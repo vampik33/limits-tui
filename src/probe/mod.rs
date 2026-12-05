@@ -1001,6 +1001,134 @@ mod tests {
             })
     }
 
+    /// Boundary magnitudes rewritten with the decimal point anywhere and the
+    /// exponent cancelling that move exactly, then perturbed by a small power
+    /// of ten. Leading and trailing zero runs keep the same value but change
+    /// the digit/trailing-zero bookkeeping exact_int has to do.
+    fn boundary_decimal_string() -> impl Strategy<Value = String> {
+        let boundary = prop::sample::select(vec![
+            "1".to_string(),
+            "10".to_string(),
+            "300".to_string(),
+            "9223372036854775806".to_string(),
+            "9223372036854775807".to_string(),
+            "9223372036854775808".to_string(),
+            "9223372036854775809".to_string(),
+        ]);
+        (
+            any::<bool>(),
+            any::<bool>(),
+            boundary,
+            0usize..25,
+            0usize..5,
+            0usize..5,
+            -3i32..=3,
+            any::<bool>(),
+            any::<bool>(),
+            0usize..4,
+        )
+            .prop_map(
+                |(negative, plus, digits, point, leading, trailing, delta, upper, exp_plus, exp_zeros)| {
+                    let len = digits.len();
+                    let point = point % (len + 1);
+                    let leading = "0".repeat(leading);
+                    let int = if point == 0 { format!("{leading}0") } else { format!("{leading}{}", &digits[..point]) };
+                    let frac = if point == len {
+                        if trailing > 0 { format!(".{}", "0".repeat(trailing)) } else { String::new() }
+                    } else {
+                        format!(".{}{}", &digits[point..], "0".repeat(trailing))
+                    };
+                    let exponent = len as i32 - point as i32 + delta;
+                    let exp_sign = if exponent < 0 {
+                        "-"
+                    } else if exp_plus {
+                        "+"
+                    } else {
+                        ""
+                    };
+                    let exp_digits = format!("{}{}", "0".repeat(exp_zeros), exponent.unsigned_abs());
+                    let sign = if negative {
+                        "-"
+                    } else if plus {
+                        "+"
+                    } else {
+                        ""
+                    };
+                    let marker = if upper { 'E' } else { 'e' };
+                    format!("{sign}{int}{frac}{marker}{exp_sign}{exp_digits}")
+                },
+            )
+    }
+
+    /// boundary_decimal_string canonicalized into JSON's numeric grammar: no
+    /// leading plus, and no zero-padded integer part. Those decorations do not
+    /// change the value, so this is the same distribution semantically while
+    /// allowing a direct string-versus-number comparison.
+    fn json_boundary_decimal_string() -> impl Strategy<Value = String> {
+        boundary_decimal_string().prop_map(|token| {
+            let exp_at = token.find(['e', 'E']).expect("boundary tokens always have an exponent");
+            let (mantissa, exponent) = token.split_at(exp_at);
+            let (sign, unsigned) = mantissa.strip_prefix('-').map_or(("", mantissa), |rest| ("-", rest));
+            let unsigned = unsigned.strip_prefix('+').unwrap_or(unsigned);
+            let (int, frac) = unsigned.split_once('.').map_or((unsigned, None), |(int, frac)| (int, Some(frac)));
+            let int = int.trim_start_matches('0');
+            let int = if int.is_empty() { "0" } else { int };
+            let frac = frac.map_or(String::new(), |frac| format!(".{frac}"));
+            format!("{sign}{int}{frac}{exponent}")
+        })
+    }
+
+    /// Valid zero spellings, including exponents whose digit strings overflow
+    /// i64. Zero times any finite power of ten is still zero, however large the
+    /// exponent token is.
+    fn zero_numeric_string() -> impl Strategy<Value = String> {
+        (any::<bool>(), 1usize..20, 0usize..20, prop::option::of((any::<bool>(), any::<bool>(), ascii_digits(1..=60))))
+            .prop_map(|(negative, int_zeros, frac_zeros, exponent)| {
+                let mut token = format!("{}{}", if negative { "-" } else { "" }, "0".repeat(int_zeros));
+                if frac_zeros > 0 {
+                    token.push('.');
+                    token.push_str(&"0".repeat(frac_zeros));
+                }
+                if let Some((upper, exp_negative, digits)) = exponent {
+                    token.push(if upper { 'E' } else { 'e' });
+                    if exp_negative {
+                        token.push('-');
+                    }
+                    token.push_str(&digits);
+                }
+                token
+            })
+    }
+
+    /// Near-miss numeric strings: every shape here has a malformed mantissa,
+    /// exponent, sign sequence, interior whitespace or non-ASCII digit, and so
+    /// must stay rejected rather than being partially parsed.
+    fn malformed_numeric_string() -> impl Strategy<Value = String> {
+        (
+            0u8..12,
+            ascii_digits(1..=8),
+            ascii_digits(1..=8),
+            prop::sample::select(vec![' ', '\t', '\n', '\r', '\u{a0}', '\u{2003}']),
+            any::<bool>(),
+        )
+            .prop_map(|(kind, a, b, inner, flip)| match kind {
+                0 => format!("{a}."),
+                1 => format!(".{a}"),
+                2 => format!("{a}..{b}"),
+                3 => format!("{a}e"),
+                4 => format!("{a}e+"),
+                5 => format!("{a}e-{b}x"),
+                6 => format!("{a}{inner}{b}"),
+                7 if flip => format!("+-{a}"),
+                7 => format!("-+{a}"),
+                8 => format!("{a}e++{b}"),
+                9 => format!("{a}e--{b}"),
+                10 => format!("{a}e{b}e{b}"),
+                11 if flip => format!("{a}٣"),
+                _ => format!("{a}４"),
+            })
+    }
+
     fn out_of_range_integer_string() -> impl Strategy<Value = String> {
         prop_oneof![
             (((i64::MAX as u64) + 1)..=u64::MAX).prop_map(|magnitude| magnitude.to_string()),
@@ -1036,7 +1164,7 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig {
-            cases: 256,
+            cases: 1024,
             rng_seed: RngSeed::Fixed(0x5eed_0000_0000_0001),
             ..ProptestConfig::default()
         })]
@@ -1045,6 +1173,28 @@ mod tests {
         fn decimal_and_exponent_strings_match_digit_string_oracle(token in numeric_string_token()) {
             let got = json_int(&serde_json::Value::String(token.clone()));
             prop_assert_eq!(got.map(|n| n.to_string()), string_int_oracle(&token));
+        }
+
+        #[test]
+        fn boundary_decimal_strings_match_digit_string_oracle(token in boundary_decimal_string()) {
+            let got = json_int(&serde_json::Value::String(token.clone()));
+            prop_assert_eq!(got.map(|n| n.to_string()), string_int_oracle(&token));
+        }
+
+        #[test]
+        fn valid_numeric_strings_agree_with_the_same_json_number(token in json_boundary_decimal_string()) {
+            let number = serde_json::from_str::<serde_json::Value>(&token).unwrap();
+            prop_assert_eq!(json_int(&serde_json::Value::String(token)), json_int(&number));
+        }
+
+        #[test]
+        fn zero_digit_strings_still_mean_zero(token in zero_numeric_string()) {
+            prop_assert_eq!(json_int(&serde_json::Value::String(token)), Some(0));
+        }
+
+        #[test]
+        fn malformed_numeric_strings_are_rejected(token in malformed_numeric_string()) {
+            prop_assert_eq!(json_int(&serde_json::Value::String(token)), None);
         }
 
         #[test]
