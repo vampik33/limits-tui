@@ -1183,7 +1183,8 @@ mod tests {
 
         #[test]
         fn valid_numeric_strings_agree_with_the_same_json_number(token in json_boundary_decimal_string()) {
-            let number = serde_json::from_str::<serde_json::Value>(&token).unwrap();
+            let number = serde_json::from_str::<serde_json::Value>(&token)
+                .unwrap_or_else(|e| panic!("generated JSON should parse: {token:?}: {e}"));
             prop_assert_eq!(json_int(&serde_json::Value::String(token)), json_int(&number));
         }
 
