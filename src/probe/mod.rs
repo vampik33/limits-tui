@@ -116,7 +116,14 @@ pub fn unix_now() -> i64 {
 pub fn json_int(v: &serde_json::Value) -> Option<i64> {
     match v {
         serde_json::Value::Number(n) => exact_int(n.as_str()),
-        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        serde_json::Value::String(s) => {
+            let token = s.trim();
+            match token.strip_prefix('+') {
+                Some(rest) if !rest.starts_with('-') => exact_int(rest),
+                Some(_) => None,
+                None => exact_int(token),
+            }
+        }
         _ => None,
     }
 }
@@ -258,6 +265,8 @@ fn wait_until(tries: u32, mut cond: impl FnMut() -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
 
     /// Per-test temp dir, removed on drop.
     pub(super) struct Scratch(pub(super) std::path::PathBuf);
@@ -944,37 +953,212 @@ mod tests {
         assert!(max_seen && min_seen, "max {max_seen}, min {min_seen}");
     }
 
+    fn ascii_digits(range: std::ops::RangeInclusive<usize>) -> impl Strategy<Value = String> {
+        prop::collection::vec(0u8..=9, range)
+            .prop_map(|digits| digits.into_iter().map(|digit| char::from(b'0' + digit)).collect())
+    }
+
+    fn whitespace_string() -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::sample::select(vec![' ', '\t', '\n', '\r', '\u{a0}', '\u{2003}']), 0..=3)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn exponent_string() -> impl Strategy<Value = String> {
+        (any::<bool>(), any::<bool>(), any::<bool>(), ascii_digits(1..=30)).prop_map(
+            |(upper, negative, plus, digits)| {
+                let marker = if upper { 'E' } else { 'e' };
+                let sign = if negative {
+                    "-"
+                } else if plus {
+                    "+"
+                } else {
+                    ""
+                };
+                format!("{marker}{sign}{digits}")
+            },
+        )
+    }
+
+    fn numeric_string_token() -> impl Strategy<Value = String> {
+        (
+            any::<bool>(),
+            any::<bool>(),
+            ascii_digits(1..=24),
+            prop::option::of(ascii_digits(1..=24)),
+            prop::option::of(exponent_string()),
+        )
+            .prop_map(|(negative, plus, int, frac, exponent)| {
+                let sign = if negative {
+                    "-"
+                } else if plus {
+                    "+"
+                } else {
+                    ""
+                };
+                let frac = frac.map_or(String::new(), |frac| format!(".{frac}"));
+                let exponent = exponent.unwrap_or_default();
+                format!("{sign}{int}{frac}{exponent}")
+            })
+    }
+
+    fn out_of_range_integer_string() -> impl Strategy<Value = String> {
+        prop_oneof![
+            (((i64::MAX as u64) + 1)..=u64::MAX).prop_map(|magnitude| magnitude.to_string()),
+            (((i64::MAX as u64) + 2)..=u64::MAX).prop_map(|magnitude| format!("-{magnitude}")),
+            (19u32..=200).prop_map(|exponent| format!("1e{exponent}")),
+            (19u32..=200).prop_map(|exponent| format!("-1e{exponent}")),
+        ]
+    }
+
+    fn string_int_oracle(text: &str) -> Option<String> {
+        let token = text.trim();
+        let token = match token.strip_prefix('+') {
+            Some(rest) if rest.starts_with('-') => return None,
+            Some(rest) => rest,
+            None => token,
+        };
+        let unsigned = token.strip_prefix('-').unwrap_or(token);
+        let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+            None => (unsigned, None),
+        };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let valid_mantissa = match mantissa.split_once('.') {
+            Some((int, frac)) => digits(int) && digits(frac),
+            None => digits(mantissa),
+        };
+        let valid_exponent = exponent.is_none_or(|exponent| {
+            let digits_part = exponent.strip_prefix('+').or_else(|| exponent.strip_prefix('-')).unwrap_or(exponent);
+            digits(digits_part)
+        });
+        if valid_mantissa && valid_exponent { int_oracle(token) } else { None }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(0x5eed_0000_0000_0001),
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn decimal_and_exponent_strings_match_digit_string_oracle(token in numeric_string_token()) {
+            let got = json_int(&serde_json::Value::String(token.clone()));
+            prop_assert_eq!(got.map(|n| n.to_string()), string_int_oracle(&token));
+        }
+
+        #[test]
+        fn integer_strings_round_trip(
+            n in any::<i64>(),
+            leading_zeros in 0usize..8,
+            plus in any::<bool>(),
+            before in whitespace_string(),
+            after in whitespace_string(),
+        ) {
+            let sign = if n < 0 { "-" } else if plus { "+" } else { "" };
+            let magnitude = n.unsigned_abs();
+            let token = format!("{before}{sign}{}{magnitude}{after}", "0".repeat(leading_zeros));
+            prop_assert_eq!(json_int(&serde_json::Value::String(token)), Some(n));
+        }
+
+        #[test]
+        fn proper_fraction_strings_are_rejected(
+            negative in any::<bool>(),
+            zeros in 0usize..12,
+            first in 1u8..=9,
+            rest in ascii_digits(0..=12),
+        ) {
+            let fraction = format!("{}{}{}", "0".repeat(zeros), char::from(b'0' + first), rest);
+            let token = format!("{}0.{fraction}", if negative { "-" } else { "" });
+            prop_assert_eq!(json_int(&serde_json::Value::String(token)), None);
+        }
+
+        #[test]
+        fn out_of_range_integer_strings_are_rejected(token in out_of_range_integer_string()) {
+            prop_assert_eq!(json_int(&serde_json::Value::String(token)), None);
+        }
+
+        #[test]
+        fn surrounding_whitespace_does_not_change_numeric_string_parsing(
+            token in numeric_string_token(),
+            before in whitespace_string(),
+            after in whitespace_string(),
+        ) {
+            let bare = json_int(&serde_json::Value::String(token.clone()));
+            let wrapped = json_int(&serde_json::Value::String(format!("{before}{token}{after}")));
+            prop_assert_eq!(wrapped, bare);
+        }
+    }
+
     #[test]
-    fn json_int_reads_only_integer_strings() {
+    fn json_int_reads_numeric_strings_exactly() {
         for (s, want) in [
             ("0", 0),
             ("-1", -1),
+            ("+1", 1),
             (" 42 ", 42),
+            ("\u{a0}42\t", 42),
+            ("00042", 42),
+            ("1.0", 1),
+            ("-1.0", -1),
+            ("1e3", 1000),
+            (" 1e3 ", 1000),
+            ("1E+3", 1000),
+            ("+1e3", 1000),
+            ("300.000", 300),
+            ("3000e-1", 300),
+            ("0.003e5", 300),
             ("1800000000", 1_800_000_000),
             ("9223372036854775807", i64::MAX),
             ("-9223372036854775808", i64::MIN),
+            ("9.223372036854775807e18", i64::MAX),
+            ("-9.223372036854775808e18", i64::MIN),
         ] {
             assert_eq!(json_int(&s.into()), Some(want), "{s:?}");
         }
         for s in [
             "0.5",
             "-0.5",
-            "1.0",
+            "300.00000000000001",
             "1e30",
             "-1e30",
-            "1e3",
+            "9223372036854775808",
+            "-9223372036854775809",
             "NaN",
             "inf",
             "-inf",
             "infinity",
-            "9223372036854775808",
             "",
+            " \t\n",
             "abc",
+            "1 0",
+            "1e",
+            "1e+",
+            ".5",
+            "1.",
+            "+-1",
         ] {
             assert_eq!(json_int(&s.into()), None, "{s:?}");
         }
         for v in [serde_json::Value::Null, true.into(), serde_json::json!({}), serde_json::json!([1])] {
             assert_eq!(json_int(&v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn json_int_handles_huge_exponent_strings_without_panicking() {
+        let huge = "9".repeat(1_000_000);
+        let zeros = "0".repeat(1_000_000);
+        let values: Vec<(String, Option<i64>)> = vec![
+            (format!("1e{huge}"), None),
+            (format!("1e-{huge}"), None),
+            (format!("0e{huge}"), Some(0)),
+            (format!("1{zeros}e-1000000"), Some(1)),
+            (format!("-0.{zeros}5e1000001"), Some(-5)),
+            (format!("1{zeros}e-999980"), None),
+        ];
+        for (text, want) in values {
+            assert_eq!(json_int(&serde_json::Value::String(text.clone())), want, "{}", text.len());
         }
     }
 
