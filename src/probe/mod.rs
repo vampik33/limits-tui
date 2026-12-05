@@ -1078,6 +1078,36 @@ mod tests {
         })
     }
 
+    /// Any valid JSON numeric token, with a JSON-canonical integer part: no
+    /// leading plus and no zero padding. Unlike boundary_decimal_string this
+    /// covers ordinary random mantissas as well as the i64 edge digits.
+    fn json_numeric_string() -> impl Strategy<Value = String> {
+        let int_part = prop_oneof![
+            Just("0".to_string()),
+            (1u8..=9, ascii_digits(0..=40)).prop_map(|(first, rest)| format!("{}{rest}", char::from(b'0' + first))),
+        ];
+        (any::<bool>(), int_part, prop::option::of(ascii_digits(1..=40)), prop::option::of(exponent_string())).prop_map(
+            |(negative, int, frac, exponent)| {
+                let sign = if negative { "-" } else { "" };
+                let frac = frac.map_or(String::new(), |frac| format!(".{frac}"));
+                let exponent = exponent.unwrap_or_default();
+                format!("{sign}{int}{frac}{exponent}")
+            },
+        )
+    }
+
+    /// Append zeros after the decimal point, creating the point when needed.
+    /// The denotation is unchanged, while exact_int's trailing-zero bookkeeping
+    /// has one more digit pair to cancel.
+    fn with_fraction_zeros(token: &str, zeros: usize) -> String {
+        let exp_at = token.find(['e', 'E']);
+        let (mantissa, exponent) = exp_at.map_or((token, ""), |at| token.split_at(at));
+        let zeros = "0".repeat(zeros);
+        let mantissa =
+            if mantissa.contains('.') { format!("{mantissa}{zeros}") } else { format!("{mantissa}.{zeros}") };
+        format!("{mantissa}{exponent}")
+    }
+
     /// Valid zero spellings, including exponents whose digit strings overflow
     /// i64. Zero times any finite power of ten is still zero, however large the
     /// exponent token is.
@@ -1105,7 +1135,7 @@ mod tests {
     /// must stay rejected rather than being partially parsed.
     fn malformed_numeric_string() -> impl Strategy<Value = String> {
         (
-            0u8..12,
+            0u8..16,
             ascii_digits(1..=8),
             ascii_digits(1..=8),
             prop::sample::select(vec![' ', '\t', '\n', '\r', '\u{a0}', '\u{2003}']),
@@ -1125,7 +1155,12 @@ mod tests {
                 9 => format!("{a}e--{b}"),
                 10 => format!("{a}e{b}e{b}"),
                 11 if flip => format!("{a}٣"),
-                _ => format!("{a}４"),
+                11 => format!("{a}４"),
+                12 if flip => format!("++{a}"),
+                12 => format!("--{a}"),
+                13 => format!("{a}\0{b}"),
+                14 => format!("{a}\u{85}{b}"),
+                _ => format!("{a}e{inner}{b}"),
             })
     }
 
@@ -1186,6 +1221,23 @@ mod tests {
             let number = serde_json::from_str::<serde_json::Value>(&token)
                 .unwrap_or_else(|e| panic!("generated JSON should parse: {token:?}: {e}"));
             prop_assert_eq!(json_int(&serde_json::Value::String(token)), json_int(&number));
+        }
+
+        #[test]
+        fn valid_json_numbers_match_digit_string_oracle(token in json_numeric_string()) {
+            let number = serde_json::from_str::<serde_json::Value>(&token)
+                .unwrap_or_else(|e| panic!("generated JSON should parse: {token:?}: {e}"));
+            prop_assert_eq!(json_int(&number).map(|n| n.to_string()), string_int_oracle(&token));
+        }
+
+        #[test]
+        fn trailing_fraction_zeros_do_not_change_json_number_results(token in json_numeric_string(), zeros in 1usize..24) {
+            let padded = with_fraction_zeros(&token, zeros);
+            let bare_value = serde_json::from_str::<serde_json::Value>(&token)
+                .unwrap_or_else(|e| panic!("generated JSON should parse: {token:?}: {e}"));
+            let padded_value = serde_json::from_str::<serde_json::Value>(&padded)
+                .unwrap_or_else(|e| panic!("generated JSON should parse: {padded:?}: {e}"));
+            prop_assert_eq!(json_int(&padded_value), json_int(&bare_value));
         }
 
         #[test]
