@@ -17,7 +17,7 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use super::child::run_bounded;
 use super::{
     Brand, ErrorCode, FetchOk, HiddenMode, ProbeError, ProbeResult, Provider, UsageWindow, inherit_safe_path, json_int,
-    read_small_file, timeout_from_env, unix_now,
+    read_small_file_until, timeout_from_env, unix_now,
 };
 
 /// argv[1] that runs limits-tui as the Devin probe's DNS lookup child:
@@ -110,18 +110,21 @@ impl Resolver for ChildResolver {
     }
 }
 
-fn load_credentials() -> Result<Credentials, ProbeError> {
+fn load_credentials(deadline: Instant) -> Result<Credentials, ProbeError> {
     let path = std::env::var("DEVIN_CREDENTIALS")
         .map(std::path::PathBuf::from)
         .ok()
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share/devin/credentials.toml")))
         .ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no home dir"))?;
-    read_credentials(&path)
+    read_credentials(&path, deadline)
 }
 
-fn read_credentials(path: &std::path::Path) -> Result<Credentials, ProbeError> {
-    let text = read_small_file(path)
-        .map_err(|_| ProbeError::new(ErrorCode::NotSignedIn, "credentials file is missing or invalid"))?;
+fn read_credentials(path: &std::path::Path, deadline: Instant) -> Result<Credentials, ProbeError> {
+    let text = read_small_file_until(path, deadline).map_err(|e| match e.kind() {
+        // A stalled read says nothing about the sign-in.
+        std::io::ErrorKind::TimedOut => ProbeError::new(ErrorCode::Timeout, e.to_string()),
+        _ => ProbeError::new(ErrorCode::NotSignedIn, "credentials file is missing or invalid"),
+    })?;
     let creds: toml::Value = toml::from_str(&text)
         .map_err(|_| ProbeError::new(ErrorCode::NotSignedIn, "credentials file is missing or invalid"))?;
     let api_key = creds
@@ -175,7 +178,7 @@ fn map_error(e: ureq::Error) -> ProbeError {
 pub fn fetch() -> ProbeResult {
     let deadline = Instant::now() + timeout_from_env("DEVIN_LIMITS_TIMEOUT", DEFAULT_TIMEOUT_SECS);
 
-    let creds = load_credentials()?;
+    let creds = load_credentials(deadline)?;
     let url = status_url(&creds.api_server_url)?;
     let body = serde_json::json!({
         "metadata": {
@@ -811,7 +814,7 @@ mod tests {
         let scratch = Scratch::new("creds");
         let path = scratch.path("credentials.toml");
         std::fs::write(&path, CREDENTIALS).unwrap();
-        assert_eq!(read_credentials(&path).ok().unwrap().api_key, "test-key");
+        assert_eq!(read_credentials(&path, far()).ok().unwrap().api_key, "test-key");
     }
 
     #[test]
@@ -820,15 +823,37 @@ mod tests {
         let (target, link) = (scratch.path("target.toml"), scratch.path("credentials.toml"));
         std::fs::write(&target, CREDENTIALS).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(read_credentials(&link).ok().unwrap().api_key, "test-key");
+        assert_eq!(read_credentials(&link, far()).ok().unwrap().api_key, "test-key");
     }
 
     #[test]
     fn fifo_credentials_fail_without_blocking() {
         let scratch = Scratch::new("credsfifo");
         let fifo = scratch.fifo("credentials.toml");
-        let err = promptly(move || read_credentials(&fifo).err()).expect("should fail");
+        let err = promptly(move || read_credentials(&fifo, far()).err()).expect("should fail");
         assert_eq!(err.code, ErrorCode::NotSignedIn, "{}", err.detail);
+    }
+
+    /// A deadline no credentials read in a test gets near.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_stuck_credentials_read_is_a_timeout_not_signed_out() {
+        let scratch = Scratch::new("credsstuck");
+        let path = scratch.path("credentials.toml");
+        std::fs::write(&path, CREDENTIALS).unwrap();
+        // A helper still stuck reading this path, as on a stalled filesystem.
+        let held = crate::probe::ReadClaim::new(&path).unwrap();
+        let err = promptly({
+            let path = path.clone();
+            move || read_credentials(&path, far()).err()
+        })
+        .expect("a stuck read is an error");
+        assert_eq!(err.code, ErrorCode::Timeout, "{}", err.detail);
+        drop(held);
+        assert_eq!(read_credentials(&path, far()).ok().unwrap().api_key, "test-key");
     }
 
     #[test]
@@ -836,7 +861,7 @@ mod tests {
         let scratch = Scratch::new("credsbig");
         let path = scratch.path("credentials.toml");
         std::fs::write(&path, format!("{CREDENTIALS}{}", "\n".repeat(MAX_FILE_BYTES as usize))).unwrap();
-        let err = read_credentials(&path).err().expect("should fail");
+        let err = read_credentials(&path, far()).err().expect("should fail");
         assert_eq!(err.code, ErrorCode::NotSignedIn, "{}", err.detail);
     }
 
