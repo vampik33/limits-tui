@@ -202,7 +202,8 @@ struct Groups {
 impl Groups {
     /// Whether a leader running `program` was left to a reaper thread and
     /// is not reaped yet, or a spawn of `program` is still in flight past
-    /// its deadline (stalled in exec).
+    /// its deadline (stalled in exec, or only slow under load: that one is
+    /// refused too, until it returns).
     fn is_stuck(&self, program: &OsStr) -> bool {
         let now = Instant::now();
         self.leaders.iter().any(|leader| leader.stuck && leader.program == program)
@@ -263,15 +264,13 @@ impl Children {
     /// mount). Past `deadline` this fails with ErrorKind::TimedOut and leaves
     /// the spawn to that thread, which kills and reaps the child if one ever
     /// starts; until the spawn returns, `is_stuck` refuses its program. With
-    /// `deadline` already passed, nothing is spawned. Otherwise the thread
-    /// lives until the returned Forker is dropped, which must wait until the
-    /// child is reaped or left to a reaper thread: a child asked to get a
-    /// signal when its parent exits (PR_SET_PDEATHSIG, tied to the thread that
-    /// forked it) gets it then. `cmd` is left empty.
+    /// `deadline` passed before the spawn begins, nothing is spawned. The
+    /// thread lives until the returned Forker is dropped, which must wait
+    /// until the child is reaped or left to a reaper thread: the child gets
+    /// SIGKILL when that thread exits (`die_with_parent`). `cmd` is left
+    /// empty.
     fn spawn_child_by(&'static self, cmd: &mut Command, deadline: Instant) -> std::io::Result<(Child, Forker)> {
-        if Instant::now() >= deadline {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the deadline passed before the spawn"));
-        }
+        die_with_parent(cmd);
         let mut cmd = std::mem::replace(cmd, Command::new(""));
         #[cfg(any(test, feature = "test-support"))]
         let hold = HOLD_NEXT.take();
@@ -302,7 +301,10 @@ impl Children {
         })?;
         match handed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(spawned) => spawned.map(|child| (child, Forker { _release: release })),
-            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the child did not start by its deadline")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the child did not start by its deadline"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other("the spawn thread died")),
         }
     }
 
@@ -313,7 +315,8 @@ impl Children {
     /// is killed there and then. So a child is spawned before `kill_all` and
     /// killed by it, killed by its own spawn, or never spawned. Only a spawn
     /// still stalled in exec when `kill_all` stops waiting (SPAWN_WAIT) and the
-    /// process exits can leave a child that outlives the quit. A killed child is
+    /// process exits can leave a child that outlives the quit, and on Linux
+    /// not one `spawn_child_by` started (`die_with_parent`). A killed child is
     /// still returned, for the caller to reap through `reap`. Fails as `spawn`
     /// does, short of its TimedOut (`spawn_child_by`).
     pub(crate) fn spawn_child(&self, cmd: &mut Command, deadline: Instant) -> std::io::Result<Child> {
@@ -322,6 +325,11 @@ impl Children {
             let mut groups = self.lock();
             if groups.closed {
                 return Err(std::io::Error::other("quitting: no new child"));
+            }
+            // Checked here, on the thread that spawns: `spawn_child_by`'s
+            // caller may have given up before this thread ran.
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the deadline passed before the spawn"));
             }
             if groups.is_stuck(&program) {
                 return Err(std::io::Error::new(
@@ -546,6 +554,37 @@ impl Children {
         // Not under the lock: other reaps and holds go on meanwhile.
         let _ = held.recv();
     }
+}
+
+/// Make the child of `cmd` get SIGKILL when the thread that forks it exits
+/// (Linux: PR_SET_PDEATHSIG), which includes our own exit.
+/// `Children::spawn_child_by` keeps that thread until the child is reaped or
+/// left to a reaper thread, so the signal only fires when we exit first: with a
+/// spawn still stalled in exec past its deadline (`--once` then exits) or past
+/// SPAWN_WAIT on quit, or on a signal. The signal stays pending through a
+/// stalled exec and ends the child before it runs. The spawn fails if we exited
+/// before the prctl, as the signal would never come.
+fn die_with_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: the closure runs in the forked child before exec. It calls
+        // only prctl and getppid, which are async-signal-safe, and builds its
+        // errors from errno without allocating.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
 }
 
 /// The thread that spawned a child (`Children::spawn_child_by`): it lives
@@ -1128,26 +1167,13 @@ mod tests {
     }
 
     /// The thread that forks a child lives until the child is reaped, so a
-    /// child set to die with it (PR_SET_PDEATHSIG, as Devin's lookup is)
+    /// child set to die with it (`die_with_parent`, as every child is)
     /// isn't killed as soon as it starts.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_child_set_to_die_with_the_thread_that_forked_it_lives_until_reaped() {
-        fn die_with_parent(cmd: &mut Command) {
-            // SAFETY: the hook runs in the forked child before exec and only
-            // calls prctl, which is async-signal-safe; it allocates nothing.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
         static CHILDREN: Children = Children::new();
         let mut cmd = sh("sleep 0.5; echo alive");
-        die_with_parent(&mut cmd);
         let out = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
             run_bounded_with(&CHILDREN, &mut cmd, Instant::now() + Duration::from_secs(5))
@@ -1156,7 +1182,6 @@ mod tests {
 
         let mut cmd = sh("exec sleep 30");
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
-        die_with_parent(&mut cmd);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
             CHILDREN.spawn(&mut cmd, later()).expect("cannot spawn")
@@ -1165,6 +1190,43 @@ mod tests {
         let exited = child.has_exited().unwrap_or(true);
         drop(child);
         assert!(!exited, "a spawned child died with its spawn");
+    }
+
+    /// Every child gets SIGKILL once the thread that forked it exits, as it
+    /// does when we exit, say with `--once` done while a spawn is still
+    /// stalled in exec.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_gets_sigkill_when_the_thread_that_forked_it_exits() {
+        use std::os::unix::process::ExitStatusExt;
+        static CHILDREN: Children = Children::new();
+        let mut cmd = sh("exec sleep 30");
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        let mut child = {
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            CHILDREN.spawn(&mut cmd, later()).expect("cannot spawn")
+        };
+        // Lets the spawn thread end while the child is still unreaped.
+        drop(std::mem::replace(&mut child._forker, Forker { _release: mpsc::channel().0 }));
+        let pid = child.id() as libc::pid_t;
+        let exited = wait_until(40, || child.has_exited().unwrap_or(false));
+        let status = crate::test_support::unreaped_exit_status(pid);
+        drop(child);
+        assert!(exited, "the child outlived the thread that forked it");
+        assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGKILL));
+    }
+
+    /// The thread that spawns checks the deadline itself: a spawn whose caller
+    /// gave up before that thread ran starts nothing.
+    #[test]
+    fn spawn_child_past_its_deadline_spawns_nothing() {
+        static CHILDREN: Children = Children::new();
+        let mut cmd = sh("echo ran");
+        cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
+        let spawned = CHILDREN.spawn_child(&mut cmd, Instant::now());
+        assert_eq!(spawned.map(|child| child.id()).map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+        let groups = CHILDREN.lock();
+        assert!(groups.live.is_empty() && groups.spawning.is_empty(), "a spawn past its deadline left a record");
     }
 
     /// `script` run bounded with `budget` on another thread, its group
