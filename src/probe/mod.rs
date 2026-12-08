@@ -1257,7 +1257,10 @@ mod tests {
         let path = scratch.path("capture");
         let (release, read) = stalled_reader(&CALLS);
         let start = std::time::Instant::now();
-        let err = read_until(&path, start + Duration::from_millis(100), read).unwrap_err();
+        let err = promptly({
+            let path = path.clone();
+            move || read_until(&path, start + Duration::from_millis(100), read).unwrap_err()
+        });
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
 

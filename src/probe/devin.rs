@@ -120,11 +120,7 @@ fn load_credentials(deadline: Instant) -> Result<Credentials, ProbeError> {
 }
 
 fn read_credentials(path: &std::path::Path, deadline: Instant) -> Result<Credentials, ProbeError> {
-    let text = read_small_file_until(path, deadline).map_err(|e| match e.kind() {
-        // A stalled read says nothing about the sign-in.
-        std::io::ErrorKind::TimedOut => ProbeError::new(ErrorCode::Timeout, e.to_string()),
-        _ => ProbeError::new(ErrorCode::NotSignedIn, "credentials file is missing or invalid"),
-    })?;
+    let text = read_small_file_until(path, deadline).map_err(credentials_read_error)?;
     let creds: toml::Value = toml::from_str(&text)
         .map_err(|_| ProbeError::new(ErrorCode::NotSignedIn, "credentials file is missing or invalid"))?;
     let api_key = creds
@@ -142,6 +138,22 @@ fn read_credentials(path: &std::path::Path, deadline: Instant) -> Result<Credent
         .unwrap_or(DEFAULT_API_SERVER_URL)
         .to_string();
     Ok(Credentials { api_key, api_server_url })
+}
+
+/// A failed credentials read: a file problem means not signed in; a stalled
+/// read, a helper thread that can't start or an I/O error says nothing about
+/// the sign-in.
+fn credentials_read_error(e: std::io::Error) -> ProbeError {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::TimedOut => ProbeError::new(ErrorCode::Timeout, e.to_string()),
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::InvalidInput
+        | ErrorKind::FileTooLarge
+        | ErrorKind::InvalidData => ProbeError::new(ErrorCode::NotSignedIn, "credentials file is missing or invalid"),
+        _ => ProbeError::new(ErrorCode::Failed, e.to_string()),
+    }
 }
 
 /// The GetUserStatus endpoint on the configured server. The request carries
@@ -863,6 +875,28 @@ mod tests {
         std::fs::write(&path, format!("{CREDENTIALS}{}", "\n".repeat(MAX_FILE_BYTES as usize))).unwrap();
         let err = read_credentials(&path, far()).err().expect("should fail");
         assert_eq!(err.code, ErrorCode::NotSignedIn, "{}", err.detail);
+    }
+
+    #[test]
+    fn credentials_read_errors_are_classified_by_kind() {
+        use std::io::{Error, ErrorKind};
+        let code = |kind: ErrorKind| credentials_read_error(Error::new(kind, "boom")).code;
+        assert_eq!(code(ErrorKind::TimedOut), ErrorCode::Timeout);
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidInput,
+            ErrorKind::FileTooLarge,
+            ErrorKind::InvalidData,
+        ] {
+            assert_eq!(code(kind), ErrorCode::NotSignedIn, "{kind:?}");
+        }
+        // A thread or PID limit (spawn fails with EAGAIN) or an I/O error is no sign-in hint.
+        for kind in [ErrorKind::WouldBlock, ErrorKind::Other, ErrorKind::Interrupted] {
+            let err = credentials_read_error(Error::new(kind, "boom"));
+            assert_eq!(err.code, ErrorCode::Failed, "{kind:?}");
+            assert_eq!(err.detail, "boom");
+        }
     }
 
     #[test]
