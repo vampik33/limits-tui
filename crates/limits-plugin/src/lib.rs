@@ -232,9 +232,15 @@ pub fn json_f64(v: &serde_json::Value) -> Option<f64> {
 /// the caller, and O_NOCTTY, so a terminal there can't become ours; the type
 /// is checked on the open file, so the path can't be swapped after the check.
 pub fn read_small_file(path: &std::path::Path) -> std::io::Result<String> {
+    read_small_file_with(path, 0)
+}
+
+/// `read_small_file` with `flags` added to the open (O_NOFOLLOW).
+fn read_small_file_with(path: &std::path::Path, flags: libc::c_int) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind, Read};
     use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)?;
+    let file =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | flags).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
     }
@@ -246,56 +252,151 @@ pub fn read_small_file(path: &std::path::Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))
 }
 
-/// Paths whose read helper hasn't returned yet.
-static READING: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Most read helpers one path may have running. A helper that is stuck holds
+/// its slot until its read returns; there can be several only when the path is
+/// a symlink repointed after each stall.
+const MAX_READ_HELPERS: usize = 4;
 
-/// A claim on a path in READING, released when dropped (also if a read panics).
-pub(crate) struct ReadClaim(std::path::PathBuf);
+/// What a running read helper holds on a path, besides its slot.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Claim {
+    /// Looking up the path's symlink target: one lookup per path.
+    Lookup(std::path::PathBuf),
+    /// Reading the path, or the symlink target it had (made absolute): one
+    /// read per target.
+    Read(std::path::PathBuf, Option<std::path::PathBuf>),
+}
 
-impl ReadClaim {
-    /// `None` while an earlier read of `path` is still running.
+/// The read helpers still running.
+struct Reading {
+    /// Helpers per path.
+    helpers: std::collections::BTreeMap<std::path::PathBuf, usize>,
+    claims: std::collections::BTreeSet<Claim>,
+}
+
+static READING: std::sync::Mutex<Reading> = std::sync::Mutex::new(Reading {
+    helpers: std::collections::BTreeMap::new(),
+    claims: std::collections::BTreeSet::new(),
+});
+
+fn reading() -> std::sync::MutexGuard<'static, Reading> {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A helper's slot for its path in READING, released when dropped (also if a
+/// read panics).
+pub(crate) struct HelperSlot(std::path::PathBuf);
+
+impl HelperSlot {
+    /// `None` while MAX_READ_HELPERS reads of `path` are still running.
     pub(crate) fn new(path: &std::path::Path) -> Option<Self> {
-        let mut reading = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        reading.insert(path.to_path_buf()).then(|| Self(path.to_path_buf()))
+        let mut reading = reading();
+        let count = reading.helpers.entry(path.to_path_buf()).or_insert(0);
+        (*count < MAX_READ_HELPERS).then(|| {
+            *count += 1;
+            Self(path.to_path_buf())
+        })
     }
 }
 
-impl Drop for ReadClaim {
+impl Drop for HelperSlot {
     fn drop(&mut self) {
-        READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        let mut reading = reading();
+        if let Some(count) = reading.helpers.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                reading.helpers.remove(&self.0);
+            }
+        }
     }
+}
+
+/// A claim in READING, released when dropped.
+pub(crate) struct Claimed(Claim);
+
+impl Claimed {
+    /// `None` while another helper holds `claim`.
+    pub(crate) fn new(claim: Claim) -> Option<Self> {
+        reading().claims.insert(claim.clone()).then(|| Self(claim))
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        reading().claims.remove(&self.0);
+    }
+}
+
+/// Where the symlink at `path` points, made absolute; `None` if `path` is no
+/// symlink (or can't be looked up).
+pub(crate) fn link_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    // `with_file_name` keeps an absolute target as it is.
+    Some(path.with_file_name(std::fs::read_link(path).ok()?))
 }
 
 /// `read_small_file`, given up at `deadline` with `TimedOut`. O_NONBLOCK
 /// doesn't bound a regular file's open or read on a stalled filesystem (a hard
 /// NFS mount), so the read runs on a helper thread. That read can't be
-/// cancelled: a stuck helper runs on past the probe, and until it returns a
-/// later read of the same path fails at once instead of adding another.
+/// cancelled: a stuck helper runs on past the probe. Until it returns, a later
+/// read of the same path fails at once instead of adding another, unless the
+/// path is a symlink that now points elsewhere: that target is read, up to
+/// MAX_READ_HELPERS helpers per path. The helper opens the target it looked up
+/// (and a path that was no symlink with O_NOFOLLOW), so it never holds one
+/// target's claim while stuck on another. Only the path's own symlink is
+/// compared, not a symlinked directory above it.
 pub fn read_small_file_until(path: &std::path::Path, deadline: std::time::Instant) -> std::io::Result<String> {
-    read_until(path, deadline, read_small_file)
+    read_until(path, deadline, link_target, read_small_file_with)
 }
 
 fn read_until(
     path: &std::path::Path,
     deadline: std::time::Instant,
-    read: impl FnOnce(&std::path::Path) -> std::io::Result<String> + Send + 'static,
+    lookup: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf> + Send + 'static,
+    read: impl FnOnce(&std::path::Path, libc::c_int) -> std::io::Result<String> + Send + 'static,
 ) -> std::io::Result<String> {
-    use std::io::{Error, ErrorKind};
-    let claim =
-        ReadClaim::new(path).ok_or_else(|| Error::new(ErrorKind::TimedOut, "an earlier read of the file is stuck"))?;
+    let slot = HelperSlot::new(path).ok_or_else(stuck)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("read_small_file".into()).spawn(move || {
-        let result = read(&claim.0);
-        drop(claim);
+        let result = helper_read(&slot.0, deadline, lookup, read);
+        drop(slot);
         let _ = tx.send(result);
     })?;
     match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
         Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Error::new(ErrorKind::TimedOut, "file read timed out")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
         // The helper ended without an answer: it panicked, which is no timeout.
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::other("file read helper failed")),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other("file read helper failed")),
     }
+}
+
+/// A read helper's work, past taking its slot: look up the target, then read it.
+fn helper_read(
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+    lookup: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
+    read: impl FnOnce(&std::path::Path, libc::c_int) -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    let target = {
+        let _lookup_claim = Claimed::new(Claim::Lookup(path.to_path_buf())).ok_or_else(stuck)?;
+        lookup(path)
+    };
+    // The probe gave up during the lookup: don't start an open nobody waits for.
+    if std::time::Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let _read_claim = Claimed::new(Claim::Read(path.to_path_buf(), target.clone())).ok_or_else(stuck)?;
+    match &target {
+        Some(target) => read(target, 0),
+        None => read(path, libc::O_NOFOLLOW),
+    }
+}
+
+fn stuck() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "an earlier read of the file is stuck")
+}
+
+fn timed_out() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "file read timed out")
 }
 
 /// Probe timeout from env var `var` (seconds, may be fractional), else
@@ -1065,9 +1166,12 @@ mod tests {
     /// A reader that blocks until `release` is sent (or dropped), counting its calls.
     fn stalled_reader(
         calls: &'static std::sync::atomic::AtomicU32,
-    ) -> (std::sync::mpsc::Sender<()>, impl FnOnce(&std::path::Path) -> std::io::Result<String> + Send + 'static) {
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        impl FnOnce(&std::path::Path, libc::c_int) -> std::io::Result<String> + Send + 'static,
+    ) {
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        let read = move |_: &std::path::Path| {
+        let read = move |_: &std::path::Path, _: libc::c_int| {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _ = wait.recv();
             Ok(String::from("late"))
@@ -1084,7 +1188,7 @@ mod tests {
         assert_eq!(read_small_file_until(&path, deadline).unwrap(), "{}");
         let missing = read_small_file_until(&scratch.path("nope"), deadline).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
-        assert!(READING.lock().unwrap().iter().all(|p| !p.starts_with(&scratch.0)), "claims are released");
+        assert!(reading().helpers.keys().all(|p| !p.starts_with(&scratch.0)), "claims are released");
     }
 
     #[test]
@@ -1096,7 +1200,7 @@ mod tests {
         let start = std::time::Instant::now();
         let err = promptly({
             let path = path.clone();
-            move || read_until(&path, start + Duration::from_millis(100), read).unwrap_err()
+            move || read_until(&path, start + Duration::from_millis(100), link_target, read).unwrap_err()
         });
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
@@ -1105,7 +1209,9 @@ mod tests {
         let (_release2, read2) = stalled_reader(&CALLS);
         let err = promptly({
             let path = path.clone();
-            move || read_until(&path, std::time::Instant::now() + Duration::from_secs(60), read2).unwrap_err()
+            move || {
+                read_until(&path, std::time::Instant::now() + Duration::from_secs(60), link_target, read2).unwrap_err()
+            }
         });
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1117,9 +1223,199 @@ mod tests {
 
         // Once the stuck read returns, the path can be read again.
         release.send(()).unwrap();
-        assert!(wait_until(500, || !READING.lock().unwrap().contains(&path)), "the claim is released");
+        assert!(wait_until(500, || !reading().helpers.contains_key(&path)), "the claim is released");
         std::fs::write(&path, "fresh").unwrap();
         assert_eq!(read_small_file_until(&path, std::time::Instant::now() + Duration::from_secs(5)).unwrap(), "fresh");
+    }
+
+    /// Points the symlink `link` at `target`, replacing it if it exists.
+    fn repoint(link: &std::path::Path, target: &std::path::Path) {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn a_repointed_symlink_is_read_while_its_old_target_is_stuck() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let scratch = Scratch::new("read-until-repoint");
+        let link = scratch.path("capture");
+        repoint(&link, &scratch.path("stalled"));
+        let (release, read) = stalled_reader(&CALLS);
+        let err = promptly({
+            let link = link.clone();
+            move || {
+                read_until(&link, std::time::Instant::now() + Duration::from_millis(100), link_target, read)
+                    .unwrap_err()
+            }
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // Still pointing at the stuck target: a retry fails at once without a new read.
+        let (_release2, read2) = stalled_reader(&CALLS);
+        let err = promptly({
+            let link = link.clone();
+            move || {
+                read_until(&link, std::time::Instant::now() + Duration::from_secs(60), link_target, read2).unwrap_err()
+            }
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Repointed at a healthy file: it is read although the old read is still stuck.
+        let fresh = scratch.path("fresh");
+        std::fs::write(&fresh, "fresh").unwrap();
+        repoint(&link, &fresh);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(promptly(move || read_small_file_until(&link, deadline).unwrap()), "fresh");
+        assert_eq!(reading().helpers.get(&scratch.path("capture")), Some(&1), "only the stuck helper is left");
+
+        release.send(()).unwrap();
+        assert!(wait_until(500, || !reading().helpers.contains_key(&scratch.path("capture"))), "the claim is released");
+    }
+
+    #[test]
+    fn stuck_helpers_per_path_are_capped() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let scratch = Scratch::new("read-until-cap");
+        let link = scratch.path("capture");
+        let mut releases = Vec::new();
+        // Each read sticks, and the symlink is repointed after each one.
+        for n in 0..MAX_READ_HELPERS {
+            repoint(&link, &scratch.path(&format!("stalled-{n}")));
+            let (release, read) = stalled_reader(&CALLS);
+            releases.push(release);
+            let err = promptly({
+                let link = link.clone();
+                move || {
+                    read_until(&link, std::time::Instant::now() + Duration::from_millis(50), link_target, read)
+                        .unwrap_err()
+                }
+            });
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "read {n}");
+        }
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), MAX_READ_HELPERS as u32);
+
+        // With every slot stuck, a new target fails at once without a helper.
+        let fresh = scratch.path("fresh");
+        std::fs::write(&fresh, "fresh").unwrap();
+        repoint(&link, &fresh);
+        let start = std::time::Instant::now();
+        let err = promptly({
+            let link = link.clone();
+            move || read_small_file_until(&link, std::time::Instant::now() + Duration::from_secs(60)).unwrap_err()
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert_eq!(reading().helpers.get(&link), Some(&MAX_READ_HELPERS));
+
+        // Once one stuck read returns, the path is read again.
+        releases.pop().unwrap().send(()).unwrap();
+        assert!(wait_until(500, || reading().helpers.get(&link) < Some(&MAX_READ_HELPERS)), "a slot is freed");
+        assert_eq!(read_small_file_until(&link, std::time::Instant::now() + Duration::from_secs(5)).unwrap(), "fresh");
+        drop(releases);
+        assert!(wait_until(500, || !reading().helpers.contains_key(&link)), "every slot is released");
+        assert!(
+            reading().claims.iter().all(|c| !matches!(c, Claim::Lookup(p) | Claim::Read(p, _) if p == &link)),
+            "every target claim is released"
+        );
+    }
+
+    #[test]
+    fn the_target_looked_up_is_the_one_opened() {
+        let scratch = Scratch::new("read-until-lookup-open");
+        let (a, b, link) = (scratch.path("a"), scratch.path("b"), scratch.path("capture"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        repoint(&link, &a);
+        // The link moves to b between the lookup and the open: a is read.
+        let read = {
+            let (link, b) = (link.clone(), b.clone());
+            move |target: &std::path::Path, flags| {
+                repoint(&link, &b);
+                read_small_file_with(target, flags)
+            }
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(promptly(move || read_until(&link, deadline, link_target, read)).unwrap(), "a");
+    }
+
+    #[test]
+    fn a_relative_symlink_target_is_opened_beside_the_link() {
+        let scratch = Scratch::new("read-until-relative");
+        std::fs::write(scratch.path("a"), "a").unwrap();
+        let link = scratch.path("capture");
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        assert_eq!(link_target(&link), Some(scratch.path("a")));
+        assert_eq!(read_small_file_until(&link, std::time::Instant::now() + Duration::from_secs(5)).unwrap(), "a");
+    }
+
+    #[test]
+    fn a_path_that_was_no_symlink_is_not_followed_once_it_is_one() {
+        let scratch = Scratch::new("read-until-nofollow");
+        let (path, b) = (scratch.path("capture"), scratch.path("b"));
+        std::fs::write(&path, "x").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        // The file becomes a symlink between the lookup and the open: it isn't followed.
+        let read = {
+            let (path, b) = (path.clone(), b.clone());
+            move |target: &std::path::Path, flags| {
+                repoint(&path, &b);
+                read_small_file_with(target, flags)
+            }
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let err = promptly(move || read_until(&path, deadline, link_target, read)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+    }
+
+    /// A lookup that blocks until `release` is sent (or dropped), counting its calls.
+    fn stalled_lookup(
+        calls: &'static std::sync::atomic::AtomicU32,
+    ) -> (std::sync::mpsc::Sender<()>, impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf> + Send + 'static)
+    {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let lookup = move |_: &std::path::Path| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = wait.recv();
+            None
+        };
+        (release, lookup)
+    }
+
+    #[test]
+    fn a_stuck_lookup_is_not_stacked_and_opens_nothing_once_the_probe_gave_up() {
+        static LOOKUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let scratch = Scratch::new("read-until-stuck-lookup");
+        let path = scratch.path("capture");
+        let (release, lookup) = stalled_lookup(&LOOKUPS);
+        let (_release_read, read) = stalled_reader(&READS);
+        let err = promptly({
+            let path = path.clone();
+            move || read_until(&path, std::time::Instant::now() + Duration::from_millis(50), lookup, read).unwrap_err()
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // Retries while the lookup is stuck fail without another lookup, and their helpers end.
+        for _ in 0..MAX_READ_HELPERS + 1 {
+            let (_release2, lookup2) = stalled_lookup(&LOOKUPS);
+            let (_release_read2, read2) = stalled_reader(&READS);
+            let err = promptly({
+                let path = path.clone();
+                move || {
+                    read_until(&path, std::time::Instant::now() + Duration::from_secs(60), lookup2, read2).unwrap_err()
+                }
+            });
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        }
+        assert_eq!(LOOKUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(wait_until(500, || reading().helpers.get(&path) == Some(&1)), "only the stuck helper is left");
+
+        // The lookup returns after the probe's deadline: the file is not opened.
+        release.send(()).unwrap();
+        assert!(wait_until(500, || !reading().helpers.contains_key(&path)), "the slot is released");
+        assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(reading().claims.iter().all(|c| !matches!(c, Claim::Lookup(p) | Claim::Read(p, _) if p == &path)));
     }
 
     #[test]
@@ -1130,7 +1426,7 @@ mod tests {
         let past = std::time::Instant::now() - Duration::from_secs(1);
         let path = scratch.path("f");
         let start = std::time::Instant::now();
-        let err = promptly(move || read_until(&path, past, read).unwrap_err());
+        let err = promptly(move || read_until(&path, past, link_target, read).unwrap_err());
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
         drop(release);
@@ -1141,8 +1437,9 @@ mod tests {
         let scratch = Scratch::new("read-until-panic");
         let path = scratch.path("f");
         let err =
-            read_until(&path, std::time::Instant::now() + Duration::from_secs(5), |_| panic!("boom")).unwrap_err();
+            read_until(&path, std::time::Instant::now() + Duration::from_secs(5), link_target, |_, _| panic!("boom"))
+                .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
-        assert!(wait_until(500, || !READING.lock().unwrap().contains(&path)), "the claim is released");
+        assert!(wait_until(500, || !reading().helpers.contains_key(&path)), "the claim is released");
     }
 }
