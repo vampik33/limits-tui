@@ -249,7 +249,7 @@ pub(crate) struct ReadClaim(std::path::PathBuf);
 
 impl ReadClaim {
     /// `None` while an earlier read of `path` is still running.
-    pub fn new(path: &std::path::Path) -> Option<Self> {
+    pub(crate) fn new(path: &std::path::Path) -> Option<Self> {
         let mut reading = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         reading.insert(path.to_path_buf()).then(|| Self(path.to_path_buf()))
     }

@@ -358,7 +358,7 @@ impl Children {
     /// after the wait kills its own child (see `spawn`). Doesn't wait for
     /// anything to exit: the probe and reaper threads (or init, once we exit)
     /// reap them.
-    pub fn kill_all(&self) {
+    pub(crate) fn kill_all(&self) {
         let mut groups = self.lock();
         groups.closed = true;
         let deadline = Instant::now() + SPAWN_WAIT;
