@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use super::child::{BoundedRun, CHILDREN, Pipe, has_exited, run_bounded_timed};
 use super::{
-    ErrorCode, FetchOk, ProbeError, ProbeResult, UsageWindow, absolute_dirs, inherit_safe_path, json_f64, json_int,
-    safe_path, timeout_from_env, unix_now,
+    Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, absolute_dirs, inherit_safe_path,
+    json_f64, json_int, safe_path, timeout_from_env, unix_now,
 };
 
 const DEFAULT_TIMEOUT_SECS: f64 = 15.0;
@@ -428,6 +428,23 @@ fn normalize(result: &serde_json::Value) -> Result<FetchOk, ProbeError> {
         overage_micros: None,
         fetched_at: unix_now(),
     })
+}
+
+pub struct Codex;
+
+impl Provider for Codex {
+    fn id(&self) -> &'static str {
+        "codex"
+    }
+    fn brand(&self) -> Brand {
+        Brand { icon: "✱", name: "Codex", rgb: (116, 185, 155) }
+    }
+    fn env_vars(&self) -> &'static [&'static str] {
+        &["CODEX_BIN", "CODEX_LIMITS_TIMEOUT"]
+    }
+    fn fetch(&self) -> ProbeResult {
+        fetch()
+    }
 }
 
 pub fn fetch() -> ProbeResult {

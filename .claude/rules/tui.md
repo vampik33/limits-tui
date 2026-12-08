@@ -12,5 +12,4 @@ Each rule's history is in `REVIEW.md`.
   (else "update failed") right after the source name, inside 80 columns with two live windows and the plan. Staleness
   alone never hides an error.
 - **Event-loop timing.** A running probe neither spins the event loop at its 10 ms floor nor delays its own result past
-  `PROBE_CHECK`: a new probe path goes through `start_probe`, or moves `next_at` ahead itself as the Claude path
-  does.
+  `PROBE_CHECK`: every provider's fetch goes through `start_probe` on a worker thread.

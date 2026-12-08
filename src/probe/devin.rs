@@ -16,13 +16,33 @@ use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use super::child::run_bounded;
 use super::{
-    ErrorCode, FetchOk, ProbeError, ProbeResult, UsageWindow, inherit_safe_path, json_int, read_small_file,
-    timeout_from_env, unix_now,
+    Brand, ErrorCode, FetchOk, HiddenMode, ProbeError, ProbeResult, Provider, UsageWindow, inherit_safe_path, json_int,
+    read_small_file, timeout_from_env, unix_now,
 };
 
 /// argv[1] that runs limits-tui as the Devin probe's DNS lookup child:
 /// `limits-tui __resolve <host:port> <timeout_ms>`. Internal, not in `--help`.
 pub const RESOLVE_ARG: &str = "__resolve";
+
+pub struct Devin;
+
+impl Provider for Devin {
+    fn id(&self) -> &'static str {
+        "devin"
+    }
+    fn brand(&self) -> Brand {
+        Brand { icon: "◆", name: "Devin", rgb: (139, 124, 246) }
+    }
+    fn env_vars(&self) -> &'static [&'static str] {
+        &["DEVIN_CREDENTIALS", "DEVIN_LIMITS_TIMEOUT"]
+    }
+    fn hidden_mode(&self) -> Option<HiddenMode> {
+        Some((RESOLVE_ARG, resolve_main))
+    }
+    fn fetch(&self) -> ProbeResult {
+        fetch()
+    }
+}
 
 const DEFAULT_API_SERVER_URL: &str = "https://server.codeium.com";
 const STATUS_PATH: &str = "/exa.seat_management_pb.SeatManagementService/GetUserStatus";

@@ -6,8 +6,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::probe::unix_now;
-use crate::{App, CLAUDE_STALE_SECS, SourceKind, SourceState};
+use crate::probe::{Provider, unix_now};
+use crate::{App, SourceState};
 
 const METER_W: usize = 12;
 const NAME_W: usize = 8;
@@ -55,35 +55,26 @@ fn dim_style() -> Style {
     Style::default().fg(Color::DarkGray)
 }
 
-struct Brand {
-    icon: &'static str,
-    name: &'static str,
-    color: Color,
-}
-
-fn brand(kind: SourceKind) -> Brand {
-    match kind {
-        SourceKind::Claude => Brand { icon: "✻", name: "Claude", color: Color::Rgb(217, 119, 87) },
-        SourceKind::Codex => Brand { icon: "✱", name: "Codex", color: Color::Rgb(116, 185, 155) },
-        SourceKind::Devin => Brand { icon: "◆", name: "Devin", color: Color::Rgb(139, 124, 246) },
-    }
-}
-
-fn source_row(kind: SourceKind, state: &SourceState) -> Line<'static> {
-    let b = brand(kind);
+fn source_row(provider: &dyn Provider, state: &SourceState) -> Line<'static> {
+    let b = provider.brand();
+    let (r, g, blue) = b.rgb;
     let now = unix_now();
 
-    // Claude dims when its capture is old; codex/devin dim on stale-after-error
-    // or while a manual refresh is in flight.
-    let stale = match kind {
-        SourceKind::Claude => state.last.as_ref().is_some_and(|d| now.saturating_sub(d.fetched_at) > CLAUDE_STALE_SECS),
-        _ => state.error.is_some() && state.last.is_some(),
+    // A source whose data carries its own age (Claude's capture) dims when it
+    // is old; the others dim on stale-after-error. Any source dims while a
+    // manual refresh is in flight.
+    let stale = match provider.stale_after() {
+        Some(secs) => state.last.as_ref().is_some_and(|d| now.saturating_sub(d.fetched_at) > secs),
+        None => state.error.is_some() && state.last.is_some(),
     };
     let dimmed = stale || (state.updating && state.busy);
     let fg = if dimmed { Color::DarkGray } else { Color::White };
 
     let mut spans = vec![
-        Span::styled(format!(" {} ", b.icon), Style::default().fg(if dimmed { Color::DarkGray } else { b.color })),
+        Span::styled(
+            format!(" {} ", b.icon),
+            Style::default().fg(if dimmed { Color::DarkGray } else { Color::Rgb(r, g, blue) }),
+        ),
         Span::styled(
             format!("{:<width$}", b.name, width = NAME_W),
             Style::default().fg(fg).add_modifier(Modifier::BOLD),
@@ -128,8 +119,8 @@ fn source_row(kind: SourceKind, state: &SourceState) -> Line<'static> {
             }
         }
         (None, Some(e)) => {
-            let msg = match (kind, e.code) {
-                (SourceKind::Claude, crate::probe::ErrorCode::NoData) => "… (start a Claude Code session)",
+            let msg = match provider.no_data_hint() {
+                Some(hint) if e.code == crate::probe::ErrorCode::NoData => hint,
                 _ => e.code.label(),
             };
             spans.push(Span::styled(msg, dim_style()));
@@ -154,18 +145,15 @@ pub fn draw(f: &mut Frame, app: &App) {
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
-    let rows = Layout::vertical([
-        Constraint::Length(1), // padding
-        Constraint::Length(1), // claude
-        Constraint::Length(1), // codex
-        Constraint::Length(1), // devin
-        Constraint::Min(1),    // gap
-        Constraint::Length(1), // help
-    ])
-    .split(inner);
+    let n = app.sources.len();
+    let mut constraints = vec![Constraint::Length(1)]; // padding
+    constraints.extend(std::iter::repeat_n(Constraint::Length(1), n)); // one row per source
+    constraints.push(Constraint::Min(1)); // gap
+    constraints.push(Constraint::Length(1)); // help
+    let rows = Layout::vertical(constraints).split(inner);
 
-    for (kind, row) in [(SourceKind::Claude, rows[1]), (SourceKind::Codex, rows[2]), (SourceKind::Devin, rows[3])] {
-        f.render_widget(Paragraph::new(source_row(kind, app.source_ref(kind))), row);
+    for (src, row) in app.sources.iter().zip(&rows[1..=n]) {
+        f.render_widget(Paragraph::new(source_row(src.provider, &src.state)), *row);
     }
 
     let help = Line::from(vec![
@@ -174,13 +162,17 @@ pub fn draw(f: &mut Frame, app: &App) {
         Span::styled("q", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::styled(" quit", dim_style()),
     ]);
-    f.render_widget(Paragraph::new(help), rows[5]);
+    f.render_widget(Paragraph::new(help), rows[n + 2]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{ErrorCode, FetchOk, ProbeError, UsageWindow};
+    use crate::probe::claude::{CLAUDE_STALE_SECS, Claude};
+    use crate::probe::codex::Codex;
+    use crate::probe::devin::Devin;
+    use crate::probe::{DEFAULT_POLL, ErrorCode, FetchOk, ProbeError, UsageWindow};
+    use crate::tests::fakes;
 
     fn cached(resets_in: i64, fetched_ago: i64) -> FetchOk {
         let now = unix_now();
@@ -192,16 +184,16 @@ mod tests {
         }
     }
 
-    fn row_text(kind: SourceKind, last: Option<FetchOk>, error: Option<ErrorCode>) -> String {
-        let mut state = SourceState::new();
+    fn row_text(provider: &dyn Provider, last: Option<FetchOk>, error: Option<ErrorCode>) -> String {
+        let mut state = SourceState::new(DEFAULT_POLL);
         state.last = last;
         state.error = error.map(|code| ProbeError::new(code, "detail"));
-        source_row(kind, &state).spans.iter().map(|s| s.content.as_ref()).collect()
+        source_row(provider, &state).spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
     #[test]
     fn codex_cached_with_auth_error_shows_not_signed_in() {
-        let text = row_text(SourceKind::Codex, Some(cached(3600, 60)), Some(ErrorCode::NotSignedIn));
+        let text = row_text(&Codex, Some(cached(3600, 60)), Some(ErrorCode::NotSignedIn));
         assert!(text.contains("42%"), "{text}");
         assert!(text.contains("not signed in"), "{text}");
         assert!(text.contains("ago"), "{text}");
@@ -209,42 +201,42 @@ mod tests {
 
     #[test]
     fn codex_cached_with_generic_error_shows_update_failed() {
-        let text = row_text(SourceKind::Codex, Some(cached(3600, 60)), Some(ErrorCode::Failed));
+        let text = row_text(&Codex, Some(cached(3600, 60)), Some(ErrorCode::Failed));
         assert!(text.contains("update failed"), "{text}");
         assert!(text.contains("ago"), "{text}");
     }
 
     #[test]
     fn devin_cached_with_timeout_shows_timeout() {
-        let text = row_text(SourceKind::Devin, Some(cached(3600, 60)), Some(ErrorCode::Timeout));
+        let text = row_text(&Devin, Some(cached(3600, 60)), Some(ErrorCode::Timeout));
         assert!(text.contains("timeout"), "{text}");
     }
 
     #[test]
     fn codex_expired_windows_with_auth_error_shows_not_signed_in() {
-        let text = row_text(SourceKind::Codex, Some(cached(-10, 600)), Some(ErrorCode::NotSignedIn));
+        let text = row_text(&Codex, Some(cached(-10, 600)), Some(ErrorCode::NotSignedIn));
         assert!(text.contains('…'), "{text}");
         assert!(text.contains("not signed in"), "{text}");
     }
 
     #[test]
     fn claude_fresh_with_error_shows_update_failed_without_age() {
-        let text = row_text(SourceKind::Claude, Some(cached(3600, 60)), Some(ErrorCode::Failed));
+        let text = row_text(&Claude, Some(cached(3600, 60)), Some(ErrorCode::Failed));
         assert!(text.contains("update failed"), "{text}");
         assert!(!text.contains("ago"), "{text}");
     }
 
     #[test]
     fn claude_stale_with_error_shows_label_and_age() {
-        let text = row_text(SourceKind::Claude, Some(cached(3600, CLAUDE_STALE_SECS + 60)), Some(ErrorCode::Failed));
+        let text = row_text(&Claude, Some(cached(3600, CLAUDE_STALE_SECS + 60)), Some(ErrorCode::Failed));
         assert!(text.contains("update failed"), "{text}");
         assert!(text.contains("ago"), "{text}");
     }
 
     #[test]
     fn cached_without_error_shows_no_error_label() {
-        for kind in [SourceKind::Claude, SourceKind::Codex, SourceKind::Devin] {
-            let text = row_text(kind, Some(cached(3600, 60)), None);
+        for provider in [&Claude as &dyn Provider, &Codex, &Devin] {
+            let text = row_text(provider, Some(cached(3600, 60)), None);
             assert!(text.contains("42%"), "{text}");
             for label in ["update failed", "not signed in", "timeout", "ago"] {
                 assert!(!text.contains(label), "{text}");
@@ -257,16 +249,14 @@ mod tests {
         let mut last = cached(3 * 3600, 600);
         last.windows.push(UsageWindow { label: "wk", used_percent: 63.0, resets_at: unix_now() + 4 * 86400 });
         last.plan = Some("plus".into());
-        let mut codex = SourceState::new();
+        let mut codex = SourceState::new(DEFAULT_POLL);
         codex.last = Some(last);
         codex.error = Some(ProbeError::new(ErrorCode::NotSignedIn, "detail"));
-        let app = App { claude: SourceState::new(), codex, devin: SourceState::new() };
+        let mut app = App::new(crate::providers());
+        app.sources[1].state = codex;
 
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
-        terminal.draw(|f| draw(f, &app)).unwrap();
-        let buffer = terminal.backend().buffer();
         // Rows: border, padding, Claude, Codex.
-        let row: String = (0..buffer.area.width).map(|x| buffer[(x, 3)].symbol()).collect();
+        let row = &screen(&app, 8)[3];
         assert!(row.contains("Codex"), "{row}");
         assert!(row.contains("not signed in"), "{row}");
     }
@@ -276,14 +266,60 @@ mod tests {
         for fetched_at in [i64::MIN, i64::MIN + 1, i64::MAX] {
             let mut last = cached(3600, 0);
             last.fetched_at = fetched_at;
-            let text = row_text(SourceKind::Claude, Some(last), None);
+            let text = row_text(&Claude, Some(last), None);
             assert!(text.contains("42%"), "{fetched_at}: {text}");
         }
     }
 
     #[test]
     fn no_cache_with_auth_error_shows_not_signed_in() {
-        let text = row_text(SourceKind::Codex, None, Some(ErrorCode::NotSignedIn));
+        let text = row_text(&Codex, None, Some(ErrorCode::NotSignedIn));
         assert!(text.contains("not signed in"), "{text}");
+    }
+
+    #[test]
+    fn no_data_hint_replaces_the_label_only_for_a_provider_that_has_one() {
+        let text = row_text(&Claude, None, Some(ErrorCode::NoData));
+        assert!(text.contains("start a Claude Code session"), "{text}");
+        let text = row_text(&Codex, None, Some(ErrorCode::NoData));
+        assert!(text.contains("no data") && !text.contains("session"), "{text}");
+        let text = row_text(&Claude, None, Some(ErrorCode::Failed));
+        assert!(text.contains("unavailable") && !text.contains("session"), "{text}");
+    }
+
+    #[test]
+    fn old_data_dims_only_a_provider_with_stale_after() {
+        let old = || Some(cached(3600, CLAUDE_STALE_SECS + 60));
+        assert!(row_text(&Claude, old(), None).contains("ago"));
+        assert!(!row_text(&Codex, old(), None).contains("ago"));
+        assert!(row_text(&Codex, old(), Some(ErrorCode::Failed)).contains("ago"));
+    }
+
+    /// The rows on screen, one string per buffer line.
+    fn screen(app: &App, height: u16) -> Vec<String> {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect()).collect()
+    }
+
+    #[test]
+    fn draws_one_row_per_provider_in_order() {
+        for n in [1, 4] {
+            let app = App::new(fakes().into_iter().take(n).collect());
+            let rows = screen(&app, 10);
+            let names = ["Alpha", "Bravo", "Charlie", "Delta"];
+            // Rows: border, padding, then one per source.
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(rows[2 + i].contains(name), i < n, "{n} sources, row {i}: {}", rows[2 + i]);
+            }
+            assert!(rows[8].contains("refresh") && rows[8].contains("quit"), "{}", rows[8]);
+        }
+    }
+
+    #[test]
+    fn built_in_rows_keep_their_order() {
+        let rows = screen(&App::new(crate::providers()), 8);
+        assert!(rows[2].contains("Claude") && rows[3].contains("Codex") && rows[4].contains("Devin"), "{rows:?}");
     }
 }

@@ -1,9 +1,41 @@
 //! Claude usage: read the capture file written by the claude-limits-tap
 //! statusLine wrapper. Pure file read — no network, no credentials.
 
-use super::{ErrorCode, FetchOk, ProbeError, ProbeResult, UsageWindow, json_f64, read_small_file, unix_now};
+use std::time::Duration;
+
+use super::{
+    Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, json_f64, read_small_file, unix_now,
+};
 
 pub const STATE_FILE: &str = ".local/state/herdr-claude-limits/rate_limits.json";
+
+/// The capture file is a cheap local read.
+const CLAUDE_POLL: Duration = Duration::from_secs(15);
+/// Claude data older than this renders dimmed.
+pub const CLAUDE_STALE_SECS: i64 = 15 * 60;
+
+pub struct Claude;
+
+impl Provider for Claude {
+    fn id(&self) -> &'static str {
+        "claude"
+    }
+    fn brand(&self) -> Brand {
+        Brand { icon: "✻", name: "Claude", rgb: (217, 119, 87) }
+    }
+    fn poll(&self) -> Duration {
+        CLAUDE_POLL
+    }
+    fn stale_after(&self) -> Option<i64> {
+        Some(CLAUDE_STALE_SECS)
+    }
+    fn no_data_hint(&self) -> Option<&'static str> {
+        Some("… (start a Claude Code session)")
+    }
+    fn fetch(&self) -> ProbeResult {
+        fetch()
+    }
+}
 
 /// How far past now a capture's `captured_at` may be. The tap stamps it with
 /// jq's `now` from this machine's clock, the one `unix_now` reads, so a real

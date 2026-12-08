@@ -5,31 +5,25 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use probe::{FetchOk, ProbeError, ProbeResult, unix_now};
+use probe::{FetchOk, ProbeError, ProbeResult, Provider, unix_now};
 
-/// Claude's capture file is a cheap local read.
-const CLAUDE_POLL: Duration = Duration::from_secs(15);
-/// Codex/Devin spawn a process or hit the network — poll like the mods do.
-const PROBE_POLL: Duration = Duration::from_secs(5 * 60);
 const PROBE_RETRY: Duration = Duration::from_secs(60);
 /// A running probe answers through a channel that `event::poll` can't watch,
 /// so check it this often until the probe is done.
 const PROBE_CHECK: Duration = Duration::from_millis(100);
 /// Refetch just after a reset passes so the new window shows up promptly.
 const AFTER_RESET: i64 = 15;
-/// Claude data older than this renders dimmed.
-const CLAUDE_STALE_SECS: i64 = 15 * 60;
+/// Width the `--help` env line wraps at.
+const HELP_WIDTH: usize = 60;
 
-#[derive(Clone, Copy)]
-enum SourceKind {
-    Claude,
-    Codex,
-    Devin,
+/// The providers the app shows, in row order.
+fn providers() -> Vec<&'static dyn Provider> {
+    vec![&probe::claude::Claude, &probe::codex::Codex, &probe::devin::Devin]
 }
 
-/// Result of one probe fetch, tagged with its source.
+/// Result of one probe fetch, tagged with its source's index in `App::sources`.
 struct FetchMsg {
-    kind: SourceKind,
+    index: usize,
     result: ProbeResult,
 }
 
@@ -39,13 +33,26 @@ struct SourceState {
     busy: bool,
     /// A manual refresh is in flight (for the "updating" dim).
     updating: bool,
+    /// The user asked for a refresh while a probe ran: start one more when its result lands.
+    pending_manual: bool,
     failures: u32,
     next_at: Instant,
+    /// The provider's `poll()`.
+    poll: Duration,
 }
 
 impl SourceState {
-    fn new() -> Self {
-        Self { last: None, error: None, busy: false, updating: false, failures: 0, next_at: Instant::now() }
+    fn new(poll: Duration) -> Self {
+        Self {
+            last: None,
+            error: None,
+            busy: false,
+            updating: false,
+            pending_manual: false,
+            failures: 0,
+            next_at: Instant::now(),
+            poll,
+        }
     }
 
     /// Mark a probe as started. Its result sets `next_at` through `apply`;
@@ -54,7 +61,7 @@ impl SourceState {
     fn start_probe(&mut self, manual: bool) {
         self.busy = true;
         self.updating = manual;
-        self.next_at = Instant::now() + PROBE_POLL;
+        self.next_at = Instant::now() + self.poll;
     }
 
     fn apply(&mut self, result: ProbeResult) {
@@ -63,7 +70,7 @@ impl SourceState {
         match result {
             Ok(data) => {
                 // Refetch soon after the next reset, but never later than the poll interval.
-                let mut next = Instant::now() + PROBE_POLL;
+                let mut next = Instant::now() + self.poll;
                 let now = unix_now();
                 for w in &data.windows {
                     // A source may send any timestamp: saturate, then clamp.
@@ -71,7 +78,7 @@ impl SourceState {
                         .resets_at
                         .saturating_add(AFTER_RESET)
                         .saturating_sub(now)
-                        .clamp(0, PROBE_POLL.as_secs() as i64);
+                        .clamp(0, self.poll.as_secs() as i64);
                     if until > 0 {
                         next = next.min(Instant::now() + Duration::from_secs(until as u64));
                     }
@@ -85,74 +92,63 @@ impl SourceState {
                 self.error = Some(e);
                 self.failures += 1;
                 let backoff = PROBE_RETRY.saturating_mul(1u32 << self.failures.saturating_sub(1).min(3));
-                self.next_at = Instant::now() + backoff.min(PROBE_POLL);
+                self.next_at = Instant::now() + backoff.min(self.poll);
             }
         }
     }
 }
 
+struct Source {
+    provider: &'static dyn Provider,
+    state: SourceState,
+}
+
 struct App {
-    claude: SourceState,
-    codex: SourceState,
-    devin: SourceState,
+    sources: Vec<Source>,
 }
 
 impl App {
-    fn source(&mut self, kind: SourceKind) -> &mut SourceState {
-        match kind {
-            SourceKind::Claude => &mut self.claude,
-            SourceKind::Codex => &mut self.codex,
-            SourceKind::Devin => &mut self.devin,
-        }
-    }
-    fn source_ref(&self, kind: SourceKind) -> &SourceState {
-        match kind {
-            SourceKind::Claude => &self.claude,
-            SourceKind::Codex => &self.codex,
-            SourceKind::Devin => &self.devin,
-        }
+    fn new(providers: Vec<&'static dyn Provider>) -> Self {
+        let sources =
+            providers.into_iter().map(|p| Source { provider: p, state: SourceState::new(p.poll()) }).collect();
+        Self { sources }
     }
 }
 
-fn spawn_probe(kind: SourceKind, tx: mpsc::Sender<FetchMsg>) {
+/// Mark `src` busy and run its provider's fetch on a worker thread.
+fn spawn_probe(index: usize, src: &mut Source, manual: bool, tx: &mpsc::Sender<FetchMsg>) {
+    src.state.start_probe(manual);
+    let (provider, tx) = (src.provider, tx.clone());
     std::thread::spawn(move || {
-        let result = match kind {
-            SourceKind::Codex => probe::codex::fetch(),
-            SourceKind::Devin => probe::devin::fetch(),
-            SourceKind::Claude => unreachable!(),
-        };
-        let _ = tx.send(FetchMsg { kind, result });
+        let _ = tx.send(FetchMsg { index, result: provider.fetch() });
     });
 }
 
 fn refresh_due(app: &mut App, tx: &mpsc::Sender<FetchMsg>, manual: bool) {
-    for kind in [SourceKind::Claude, SourceKind::Codex, SourceKind::Devin] {
-        let due = manual || app.source(kind).next_at <= Instant::now();
+    for (index, src) in app.sources.iter_mut().enumerate() {
+        let state = &mut src.state;
+        let due = manual || state.next_at <= Instant::now();
         if !due {
             continue;
         }
-        match kind {
-            SourceKind::Claude => {
-                // Cheap file read: no worker needed.
-                if !app.claude.busy {
-                    app.claude.busy = true;
-                    let result = probe::claude::fetch();
-                    app.claude.apply(result);
-                    app.claude.next_at = Instant::now() + CLAUDE_POLL;
-                }
+        if state.busy {
+            if manual {
+                state.updating = true;
+                state.pending_manual = true;
             }
-            kind @ (SourceKind::Codex | SourceKind::Devin) => {
-                let src = app.source(kind);
-                if src.busy {
-                    if manual {
-                        src.updating = true;
-                    }
-                    continue;
-                }
-                src.start_probe(manual);
-                spawn_probe(kind, tx.clone());
-            }
+            continue;
         }
+        spawn_probe(index, src, manual, tx);
+    }
+}
+
+/// Apply a finished fetch. A manual refresh asked for while it ran may have
+/// been answered with data sampled before the press, so start one follow-up probe.
+fn apply_msg(app: &mut App, msg: FetchMsg, tx: &mpsc::Sender<FetchMsg>) {
+    let Some(src) = app.sources.get_mut(msg.index) else { return };
+    src.state.apply(msg.result);
+    if std::mem::take(&mut src.state.pending_manual) {
+        spawn_probe(msg.index, src, true, tx);
     }
 }
 
@@ -160,24 +156,55 @@ fn refresh_due(app: &mut App, tx: &mpsc::Sender<FetchMsg>, manual: bool) {
 /// refetch until its probe ends, however long that takes, so its `next_at`
 /// must not pin the wakeup; `poll_wait`'s PROBE_CHECK cap picks up the result.
 fn next_wakeup(app: &App) -> Option<Instant> {
-    [&app.claude, &app.codex, &app.devin].into_iter().filter(|s| !s.busy).map(|s| s.next_at).min()
+    app.sources.iter().map(|s| &s.state).filter(|s| !s.busy).map(|s| s.next_at).min()
 }
 
 /// How long to wait for a key: until the next due fetch, but at most 1 s (for
 /// the countdown text), or PROBE_CHECK while a probe runs; at least 10 ms.
 fn poll_wait(app: &App, now: Instant) -> Duration {
-    let cap = if app.codex.busy || app.devin.busy { PROBE_CHECK } else { Duration::from_secs(1) };
+    let cap = if app.sources.iter().any(|s| s.state.busy) { PROBE_CHECK } else { Duration::from_secs(1) };
     next_wakeup(app).map_or(cap, |at| at.saturating_duration_since(now).min(cap)).max(Duration::from_millis(10))
 }
 
 /// One non-interactive snapshot for `--once` / unscripted checks (and for
 /// terminals that can't host a TUI). Prints one line per source.
 fn run_once() {
-    for (name, result) in
-        [("claude", probe::claude::fetch()), ("codex", probe::codex::fetch()), ("devin", probe::devin::fetch())]
-    {
-        println!("{}", once_line(name, &result));
+    for provider in providers() {
+        println!("{}", once_line(provider.id(), &provider.fetch()));
     }
+}
+
+/// `--help`: the providers' names and the environment variables they read.
+fn help_text(providers: &[&'static dyn Provider]) -> String {
+    let names: Vec<&str> = providers.iter().map(|p| p.brand().name).collect();
+    let vars: Vec<&str> = providers.iter().flat_map(|p| p.env_vars()).copied().collect();
+    let mut env = String::from("Runs fine over SSH.");
+    if !vars.is_empty() {
+        env.push_str(&format!(" Env: {}.", vars.join(", ")));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in env.split(' ') {
+        if !line.is_empty() && line.len() + 1 + word.len() > HELP_WIDTH {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    lines.push(line);
+    format!(
+        "limits-tui — {} usage limits in one TUI\n\
+         \n\
+         Usage: limits-tui [--once]\n\
+         \n\
+         Keys: r refresh all · q / Esc / Ctrl-C quit\n\
+         \n\
+         {}",
+        names.join(" / "),
+        lines.join("\n")
+    )
 }
 
 fn once_line(name: &str, result: &ProbeResult) -> String {
@@ -219,24 +246,17 @@ fn printable(text: &str) -> String {
 fn main() -> std::io::Result<()> {
     // First, so no argument of the Devin probe's lookup child can read as a flag.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|a| a == probe::devin::RESOLVE_ARG) {
-        std::process::exit(probe::devin::resolve_main(&args[2..]));
+    for (arg, run) in providers().iter().filter_map(|p| p.hidden_mode()) {
+        if args.get(1).is_some_and(|a| a == arg) {
+            std::process::exit(run(&args[2..]));
+        }
     }
     if std::env::args().any(|a| a == "--once" || a == "-1") {
         run_once();
         return Ok(());
     }
     if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "limits-tui — Claude / Codex / Devin usage limits in one TUI\n\
-             \n\
-             Usage: limits-tui [--once]\n\
-             \n\
-             Keys: r refresh all · q / Esc / Ctrl-C quit\n\
-             \n\
-             Runs fine over SSH. Env: CODEX_BIN, CODEX_LIMITS_TIMEOUT,\n\
-             DEVIN_CREDENTIALS, DEVIN_LIMITS_TIMEOUT."
-        );
+        println!("{}", help_text(&providers()));
         return Ok(());
     }
 
@@ -250,13 +270,13 @@ fn main() -> std::io::Result<()> {
 
 fn run(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel::<FetchMsg>();
-    let mut app = App { claude: SourceState::new(), codex: SourceState::new(), devin: SourceState::new() };
+    let mut app = App::new(providers());
     refresh_due(&mut app, &tx, false);
 
     loop {
         // Drain finished fetches.
         while let Ok(msg) = rx.try_recv() {
-            app.source(msg.kind).apply(msg.result);
+            apply_msg(&mut app, msg, &tx);
         }
         refresh_due(&mut app, &tx, false);
 
@@ -282,13 +302,17 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use probe::{ErrorCode, UsageWindow};
+    use probe::{Brand, DEFAULT_POLL, ErrorCode, UsageWindow};
+
+    const CLAUDE: usize = 0;
+    const CODEX: usize = 1;
+    const DEVIN: usize = 2;
 
     /// An app with every source due a minute after `now`.
     fn app_at(now: Instant) -> App {
-        let mut app = App { claude: SourceState::new(), codex: SourceState::new(), devin: SourceState::new() };
-        for s in [&mut app.claude, &mut app.codex, &mut app.devin] {
-            s.next_at = now + Duration::from_secs(60);
+        let mut app = App::new(providers());
+        for s in app.sources.iter_mut() {
+            s.state.next_at = now + Duration::from_secs(60);
         }
         app
     }
@@ -296,11 +320,11 @@ mod tests {
     #[test]
     fn start_probe_marks_busy_and_moves_next_at_ahead() {
         let now = Instant::now();
-        let mut src = SourceState::new();
+        let mut src = SourceState::new(DEFAULT_POLL);
         src.next_at = now - Duration::from_secs(1);
         src.start_probe(true);
         assert!(src.busy && src.updating);
-        assert!(src.next_at >= now + PROBE_POLL, "a running probe must not stay due");
+        assert!(src.next_at >= now + DEFAULT_POLL, "a running probe must not stay due");
         src.start_probe(false);
         assert!(!src.updating);
     }
@@ -310,8 +334,8 @@ mod tests {
         let now = Instant::now();
         let mut app = app_at(now);
         // Codex was due; starting its probe must not leave the wakeup in the past.
-        app.codex.next_at = now - Duration::from_secs(1);
-        app.codex.start_probe(false);
+        app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
+        app.sources[CODEX].state.start_probe(false);
         assert_eq!(poll_wait(&app, now), PROBE_CHECK);
     }
 
@@ -325,9 +349,9 @@ mod tests {
     fn poll_wait_is_short_for_a_due_fetch_but_never_zero() {
         let now = Instant::now();
         let mut app = app_at(now);
-        app.claude.next_at = now + Duration::from_millis(40);
+        app.sources[CLAUDE].state.next_at = now + Duration::from_millis(40);
         assert_eq!(poll_wait(&app, now), Duration::from_millis(40));
-        app.claude.next_at = now - Duration::from_secs(1);
+        app.sources[CLAUDE].state.next_at = now - Duration::from_secs(1);
         assert_eq!(poll_wait(&app, now), Duration::from_millis(10));
     }
 
@@ -335,23 +359,23 @@ mod tests {
     fn busy_overdue_source_does_not_pin_the_wakeup() {
         let now = Instant::now();
         let mut app = app_at(now);
-        // A probe that outran PROBE_POLL (a timeout above 300 s): its next_at has passed.
-        app.codex.busy = true;
-        app.codex.next_at = now - Duration::from_secs(1);
+        // A probe that outran DEFAULT_POLL (a timeout above 300 s): its next_at has passed.
+        app.sources[CODEX].state.busy = true;
+        app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
         assert_eq!(next_wakeup(&app), Some(now + Duration::from_secs(60)));
         assert_eq!(poll_wait(&app, now), PROBE_CHECK, "must not spin at the 10 ms floor");
         // Once the probe's result is applied, its next fetch counts again.
-        app.codex.apply(window_resetting_at(unix_now() + 30));
-        assert!(!app.codex.busy);
-        assert_eq!(next_wakeup(&app), Some(app.codex.next_at));
+        app.sources[CODEX].state.apply(window_resetting_at(unix_now() + 30));
+        assert!(!app.sources[CODEX].state.busy);
+        assert_eq!(next_wakeup(&app), Some(app.sources[CODEX].state.next_at));
     }
 
     #[test]
     fn busy_source_due_soon_does_not_shorten_the_probe_check() {
         let now = Instant::now();
         let mut app = app_at(now);
-        app.devin.busy = true;
-        app.devin.next_at = now + Duration::from_millis(40);
+        app.sources[DEVIN].state.busy = true;
+        app.sources[DEVIN].state.next_at = now + Duration::from_millis(40);
         assert_eq!(poll_wait(&app, now), PROBE_CHECK);
     }
 
@@ -359,12 +383,12 @@ mod tests {
     fn idle_overdue_source_still_wakes_at_once_beside_a_busy_one() {
         let now = Instant::now();
         let mut app = app_at(now);
-        app.codex.busy = true;
-        app.codex.next_at = now - Duration::from_secs(1);
-        app.devin.next_at = now - Duration::from_secs(1);
-        assert_eq!(next_wakeup(&app), Some(app.devin.next_at));
+        app.sources[CODEX].state.busy = true;
+        app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
+        app.sources[DEVIN].state.next_at = now - Duration::from_secs(1);
+        assert_eq!(next_wakeup(&app), Some(app.sources[DEVIN].state.next_at));
         assert_eq!(poll_wait(&app, now), Duration::from_millis(10));
-        app.devin.next_at = now + Duration::from_millis(40);
+        app.sources[DEVIN].state.next_at = now + Duration::from_millis(40);
         assert_eq!(poll_wait(&app, now), Duration::from_millis(40));
     }
 
@@ -372,7 +396,7 @@ mod tests {
     fn all_sources_busy_waits_probe_check() {
         let now = Instant::now();
         let mut app = app_at(now);
-        for s in [&mut app.claude, &mut app.codex, &mut app.devin] {
+        for s in app.sources.iter_mut().map(|s| &mut s.state) {
             s.busy = true;
             s.next_at = now - Duration::from_secs(1);
         }
@@ -426,10 +450,10 @@ mod tests {
     fn apply_survives_extreme_reset_times() {
         for resets_at in [i64::MAX, i64::MAX - 10, i64::MIN, i64::MIN + 10, -1] {
             let before = Instant::now();
-            let mut src = SourceState::new();
+            let mut src = SourceState::new(DEFAULT_POLL);
             src.apply(window_resetting_at(resets_at));
             let wait = src.next_at.saturating_duration_since(before);
-            assert!(wait <= PROBE_POLL + Duration::from_secs(1), "{resets_at}: {wait:?}");
+            assert!(wait <= DEFAULT_POLL + Duration::from_secs(1), "{resets_at}: {wait:?}");
             assert!(src.last.is_some(), "{resets_at}");
         }
     }
@@ -437,9 +461,250 @@ mod tests {
     #[test]
     fn apply_still_refetches_just_after_a_near_reset() {
         let before = Instant::now();
-        let mut src = SourceState::new();
+        let mut src = SourceState::new(DEFAULT_POLL);
         src.apply(window_resetting_at(unix_now() + 30));
         let wait = src.next_at.saturating_duration_since(before);
         assert!(wait >= Duration::from_secs(40) && wait <= Duration::from_secs(50), "{wait:?}");
+    }
+
+    /// A fresh fetch with one 5h window at `percent`.
+    fn canned(percent: f64) -> ProbeResult {
+        Ok(FetchOk {
+            windows: vec![UsageWindow { label: "5h", used_percent: percent, resets_at: unix_now() + 3600 }],
+            plan: None,
+            overage_micros: None,
+            fetched_at: unix_now(),
+        })
+    }
+
+    /// A provider with a canned answer, for the generic paths.
+    pub(crate) struct Fake {
+        pub(crate) id: &'static str,
+        pub(crate) name: &'static str,
+        pub(crate) percent: f64,
+    }
+
+    impl Provider for Fake {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn brand(&self) -> Brand {
+            Brand { icon: "*", name: self.name, rgb: (1, 2, 3) }
+        }
+        fn fetch(&self) -> ProbeResult {
+            canned(self.percent)
+        }
+    }
+
+    pub(crate) static FAKES: [Fake; 4] = [
+        Fake { id: "a", name: "Alpha", percent: 10.0 },
+        Fake { id: "b", name: "Bravo", percent: 20.0 },
+        Fake { id: "c", name: "Charlie", percent: 30.0 },
+        Fake { id: "d", name: "Delta", percent: 40.0 },
+    ];
+
+    pub(crate) fn fakes() -> Vec<&'static dyn Provider> {
+        FAKES.iter().map(|f| f as &dyn Provider).collect()
+    }
+
+    #[test]
+    fn registry_keeps_the_row_order_ids_and_the_resolve_mode() {
+        let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
+        assert_eq!(ids, ["claude", "codex", "devin"]);
+        let modes: Vec<_> = providers().iter().filter_map(|p| p.hidden_mode()).map(|(arg, _)| arg).collect();
+        assert_eq!(modes, [probe::devin::RESOLVE_ARG]);
+        let polls: Vec<_> = providers().iter().map(|p| p.poll()).collect();
+        assert_eq!(polls, [Duration::from_secs(15), DEFAULT_POLL, DEFAULT_POLL]);
+    }
+
+    #[test]
+    fn help_text_is_unchanged_for_the_built_in_providers() {
+        assert_eq!(
+            help_text(&providers()),
+            "limits-tui — Claude / Codex / Devin usage limits in one TUI\n\
+             \n\
+             Usage: limits-tui [--once]\n\
+             \n\
+             Keys: r refresh all · q / Esc / Ctrl-C quit\n\
+             \n\
+             Runs fine over SSH. Env: CODEX_BIN, CODEX_LIMITS_TIMEOUT,\n\
+             DEVIN_CREDENTIALS, DEVIN_LIMITS_TIMEOUT."
+        );
+    }
+
+    #[test]
+    fn help_text_without_env_vars_has_no_env_list() {
+        let help = help_text(&fakes()[..1]);
+        assert!(help.starts_with("limits-tui — Alpha usage limits in one TUI\n"), "{help}");
+        assert!(help.ends_with("\nRuns fine over SSH."), "{help}");
+        assert!(help_text(&[]).ends_with("\nRuns fine over SSH."));
+    }
+
+    #[test]
+    fn refresh_routes_each_result_to_its_own_source() {
+        let mut app = App::new(fakes());
+        let (tx, rx) = mpsc::channel();
+        refresh_due(&mut app, &tx, false);
+        assert!(app.sources.iter().all(|s| s.state.busy), "every new source is due at once");
+        for _ in 0..FAKES.len() {
+            let msg = rx.recv_timeout(Duration::from_secs(10)).expect("a fake answers at once");
+            app.sources[msg.index].state.apply(msg.result);
+        }
+        for (src, fake) in app.sources.iter().zip(&FAKES) {
+            assert!(!src.state.busy);
+            assert_eq!(src.state.last.as_ref().unwrap().windows[0].used_percent, fake.percent, "{}", fake.id);
+        }
+    }
+
+    #[test]
+    fn manual_refresh_of_a_busy_source_marks_it_updating_without_a_second_probe() {
+        let mut app = App::new(fakes());
+        let (tx, rx) = mpsc::channel();
+        app.sources[1].state.start_probe(false);
+        for (i, s) in app.sources.iter_mut().enumerate() {
+            if i != 1 {
+                s.state.next_at = Instant::now() + Duration::from_secs(60);
+            }
+        }
+        refresh_due(&mut app, &tx, true);
+        assert!(app.sources[1].state.updating && app.sources[1].state.busy);
+        // The three idle sources probe; the busy one doesn't.
+        let mut seen: Vec<usize> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap().index).collect();
+        seen.sort();
+        assert_eq!(seen, [0, 2, 3]);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    /// A provider whose fetch blocks until the test releases it; `percent` is
+    /// the fetch's 1-based sequence number.
+    struct Gated {
+        name: &'static str,
+        /// (fetches started, releases granted)
+        gate: std::sync::Mutex<(u32, u32)>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Gated {
+        const fn new(name: &'static str) -> Self {
+            Self { name, gate: std::sync::Mutex::new((0, 0)), cv: std::sync::Condvar::new() }
+        }
+        fn wait_started(&self, n: u32) {
+            let g = self.gate.lock().unwrap();
+            let (_guard, timeout) =
+                self.cv.wait_timeout_while(g, Duration::from_secs(10), |(started, _)| *started < n).unwrap();
+            assert!(!timeout.timed_out(), "{}: fetch {n} never started", self.name);
+        }
+        fn started(&self) -> u32 {
+            self.gate.lock().unwrap().0
+        }
+        fn release(&self) {
+            self.gate.lock().unwrap().1 += 1;
+            self.cv.notify_all();
+        }
+    }
+
+    impl Provider for Gated {
+        fn id(&self) -> &'static str {
+            self.name
+        }
+        fn brand(&self) -> Brand {
+            Brand { icon: "*", name: self.name, rgb: (1, 2, 3) }
+        }
+        fn fetch(&self) -> ProbeResult {
+            let mut g = self.gate.lock().unwrap();
+            g.0 += 1;
+            let seq = g.0;
+            self.cv.notify_all();
+            let _g = self.cv.wait_while(g, |(_, released)| *released < seq).unwrap();
+            canned(seq as f64)
+        }
+    }
+
+    /// An auto probe is in flight when the user presses r `presses` times: its
+    /// result is applied, then exactly one follow-up probe runs and lands.
+    fn manual_refresh_during_a_probe_runs_one_follow_up(gated: &'static Gated, presses: usize) {
+        let mut app = App::new(vec![gated as &dyn Provider]);
+        let (tx, rx) = mpsc::channel();
+        refresh_due(&mut app, &tx, false);
+        gated.wait_started(1);
+        for _ in 0..presses {
+            refresh_due(&mut app, &tx, true);
+        }
+        assert_eq!(gated.started(), 1, "no second probe while the first runs");
+        assert!(app.sources[0].state.busy && app.sources[0].state.updating);
+
+        gated.release();
+        let msg = rx.recv_timeout(Duration::from_secs(10)).expect("first probe answers");
+        apply_msg(&mut app, msg, &tx);
+        let state = &app.sources[0].state;
+        assert_eq!(state.last.as_ref().unwrap().windows[0].used_percent, 1.0);
+        assert!(state.busy && state.updating, "the press must start a follow-up probe, still dimmed");
+        gated.wait_started(2);
+
+        gated.release();
+        let msg = rx.recv_timeout(Duration::from_secs(10)).expect("follow-up answers");
+        apply_msg(&mut app, msg, &tx);
+        let state = &app.sources[0].state;
+        assert_eq!(state.last.as_ref().unwrap().windows[0].used_percent, 2.0);
+        assert!(!state.busy && !state.updating && !state.pending_manual);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "no third probe");
+        assert_eq!(gated.started(), 2);
+    }
+
+    #[test]
+    fn manual_refresh_during_a_probe_is_not_dropped() {
+        static GATED: Gated = Gated::new("one-press");
+        manual_refresh_during_a_probe_runs_one_follow_up(&GATED, 1);
+    }
+
+    #[test]
+    fn several_presses_during_a_probe_give_one_follow_up() {
+        static GATED: Gated = Gated::new("three-presses");
+        manual_refresh_during_a_probe_runs_one_follow_up(&GATED, 3);
+    }
+
+    /// The generic `apply` keeps Claude's old fixed 15 s cadence: whatever the
+    /// reset times or failure count, the next fetch is at most `poll` away.
+    #[test]
+    fn apply_never_waits_past_the_poll_interval() {
+        let poll = Duration::from_secs(15);
+        let resets = [i64::MIN, -1, 0, 1, 10, 14, 15, 16, 30, 3600, i64::MAX - 10, i64::MAX];
+        for resets_at in resets {
+            for offset in [true, false] {
+                let resets_at = if offset { unix_now().saturating_add(resets_at) } else { resets_at };
+                let before = Instant::now();
+                let mut src = SourceState::new(poll);
+                src.apply(window_resetting_at(resets_at));
+                let wait = src.next_at.saturating_duration_since(before);
+                assert!(wait <= poll + Duration::from_secs(1), "{resets_at}: {wait:?}");
+            }
+        }
+        let mut src = SourceState::new(poll);
+        for failures in 1..=40 {
+            let before = Instant::now();
+            src.apply(Err(ProbeError::new(ErrorCode::Failed, "x")));
+            assert_eq!(src.failures, failures);
+            let wait = src.next_at.saturating_duration_since(before);
+            assert!(wait <= poll + Duration::from_secs(1), "{failures}: {wait:?}");
+        }
+    }
+
+    #[test]
+    fn error_backoff_doubles_up_to_the_poll_interval() {
+        let mut src = SourceState::new(DEFAULT_POLL);
+        for want in [60, 120, 240, 300, 300] {
+            let before = Instant::now();
+            src.apply(Err(ProbeError::new(ErrorCode::Timeout, "x")));
+            let wait = src.next_at.saturating_duration_since(before).as_secs();
+            assert!((want - 1..=want).contains(&wait), "want {want}, got {wait}");
+        }
+    }
+
+    #[test]
+    fn start_probe_uses_the_sources_own_poll() {
+        let now = Instant::now();
+        let mut src = SourceState::new(Duration::from_secs(15));
+        src.start_probe(false);
+        assert!(src.next_at >= now + Duration::from_secs(15) && src.next_at < now + Duration::from_secs(16));
     }
 }

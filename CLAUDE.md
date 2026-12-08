@@ -13,9 +13,11 @@ Rust TUI that shows Claude, Codex and Devin usage limits. User-facing setup is i
 
 ## Layout
 
-- `src/main.rs`: CLI flags, `--help`, `--once`, the event loop. `src/ui.rs`: drawing.
-- `src/probe/`: `claude.rs`, `codex.rs`, `devin.rs` (one per source); `child.rs` runs child processes with deadlines
-  and kills their process groups (`CHILDREN` registry); `mod.rs` holds the result types (`FetchOk`, `ProbeError`),
+- `src/main.rs`: CLI flags, `--help`, `--once`, the event loop, and `providers()`, the plugin registry (row order).
+  `src/ui.rs`: drawing, one row per provider.
+- `src/probe/`: `claude.rs`, `codex.rs`, `devin.rs` (one `Provider` impl per source); `child.rs` runs child processes with deadlines
+  and kills their process groups (`CHILDREN` registry); `mod.rs` holds the `Provider` trait (id, brand, poll, staleness, `--help` env vars,
+  hidden argv mode, `fetch`), the result types (`FetchOk`, `ProbeError`),
   JSON and timeout helpers, safe `PATH` handling and `kill_children()`.
 - `tests/resolve_child.rs`: checks that the binary's hidden `__resolve` mode (the DNS lookup child the Devin probe
   spawns) is dispatched from `main`.
