@@ -524,8 +524,19 @@ impl RegisteredChild {
     /// the rest of its group exit within REAP_WAIT; otherwise a reaper thread
     /// reaps it later and None is returned (`Children::reap_killed`).
     pub fn kill(mut self) -> Option<ExitStatus> {
-        let child = self.child.take().expect("a RegisteredChild holds its child until it is consumed");
-        kill_and_reap(self.children, child)
+        self.finish()
+    }
+
+    /// `kill`, for `kill` and the drop: None if the child was already taken.
+    fn finish(&mut self) -> Option<ExitStatus> {
+        let child = self.child.take()?;
+        // SAFETY: killpg only sends a signal. `child` leads the group spawn
+        // created with process_group(0), and only reap_killed below reaps it,
+        // so its pid, and with it the group id, cannot have been reused.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        self.children.reap_killed(child)
     }
 
     /// Test hook: `Children::hold_reap` for this child, in the registry that
@@ -539,21 +550,8 @@ impl RegisteredChild {
 impl Drop for RegisteredChild {
     /// As `kill`, unless `kill` took the child.
     fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            kill_and_reap(self.children, child);
-        }
+        self.finish();
     }
-}
-
-/// SIGKILL `child`'s group, then `children.reap_killed` it.
-fn kill_and_reap(children: &'static Children, child: Child) -> Option<ExitStatus> {
-    // SAFETY: killpg only sends a signal. `child` leads the group spawn
-    // created with process_group(0), and only reap_killed below reaps it, so
-    // its pid, and with it the group id, cannot have been reused.
-    unsafe {
-        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-    }
-    children.reap_killed(child)
 }
 
 /// What `run_bounded_timed` got from a child.
@@ -1859,6 +1857,13 @@ mod tests {
         children.spawn(&mut cmd).expect("cannot spawn")
     }
 
+    /// Wait until a process other than `leader`, whose own command line holds
+    /// `token` until its exec, holds it: the background sleep.
+    fn wait_for_background(token: &str, leader: u32) {
+        let started = || live_with(token).iter().any(|other| *other != leader.to_string());
+        assert!(wait_until(40, started), "the background sleep never started");
+    }
+
     #[test]
     fn spawn_puts_the_child_in_a_process_group_of_its_own() {
         static CHILDREN: Children = Children::new();
@@ -1879,10 +1884,7 @@ mod tests {
         let token = sleep_token("handlekill");
         let child = spawn_registered(&CHILDREN, &format!("sleep 30 {token} & exec sleep 30"));
         let pid = child.id();
-        // The leader's own command line holds the token until its exec: wait
-        // for another process, the background sleep.
-        let started = || live_with(&token).iter().any(|other| *other != pid.to_string());
-        assert!(wait_until(40, started), "the background sleep never started");
+        wait_for_background(&token, pid);
         let recorded = CHILDREN.contains(pid);
         let status = promptly(move || child.kill());
         assert!(recorded, "{pid} is not recorded");
@@ -1907,10 +1909,7 @@ mod tests {
         let token = sleep_token("handledrop");
         let child = spawn_registered(&CHILDREN, &format!("sleep 30 {token} & exec sleep 30"));
         let pid = child.id();
-        // The leader's own command line holds the token until its exec: wait
-        // for another process, the background sleep.
-        let started = || live_with(&token).iter().any(|other| *other != pid.to_string());
-        assert!(wait_until(40, started), "the background sleep never started");
+        wait_for_background(&token, pid);
         promptly(move || drop(child));
         assert!(!CHILDREN.contains(pid), "{pid} is still recorded once dropped");
         assert!(!is_our_zombie(pid as libc::pid_t), "{pid} was not reaped");

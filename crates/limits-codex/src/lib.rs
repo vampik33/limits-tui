@@ -486,8 +486,7 @@ mod tests {
     use super::*;
 
     use limits_plugin::child::{hold_next_reap, run_bounded};
-    use limits_plugin::test_support::{OUTPUT_CAP, REAP_WAIT, isolated_children};
-    use limits_plugin::test_support::{SCRIPTS, wait_until};
+    use limits_plugin::test_support::{OUTPUT_CAP, REAP_WAIT, SCRIPTS, isolated_children, wait_until};
     use limits_plugin::test_support::{is_our_zombie, observe_exit, promptly, unreaped_exit_status};
 
     /// Per-test temp dir, removed on drop.
