@@ -8,6 +8,8 @@
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use limits_plugin::child::{BoundedRun, CHILDREN, Pipe, RegisteredChild, run_bounded_timed};
@@ -81,12 +83,63 @@ fn path_with(dir: &std::path::Path, current: Option<std::ffi::OsString>) -> std:
     path
 }
 
+/// Set while a codex lookup runs. Fetches of one source never overlap, so a
+/// lookup still running when the next one starts has outlived its fetch.
+static LOOKING_UP: AtomicBool = AtomicBool::new(false);
+
+/// find_codex_now, given up at `deadline` with a Timeout. Its checks stat
+/// files (CODEX_BIN, each PATH dir, the login shell's answer), and a stat on
+/// a stalled filesystem (a hard NFS mount) blocks with no timeout, so the
+/// lookup runs on a helper thread. That stat can't be cancelled: a stuck
+/// helper runs on past the probe, and until it returns, later lookups fail at
+/// once instead of adding another stuck thread each.
+fn find_codex(deadline: Instant) -> Result<CodexBin, ProbeError> {
+    lookup_until(&LOOKING_UP, deadline, move || find_codex_now(deadline))
+}
+
+/// `lookup` on a helper thread, waited for until `deadline`; `busy` is set
+/// while it runs, and while it is set this fails without starting another.
+fn lookup_until(
+    busy: &'static AtomicBool,
+    deadline: Instant,
+    lookup: impl FnOnce() -> Result<CodexBin, ProbeError> + Send + 'static,
+) -> Result<CodexBin, ProbeError> {
+    /// Clears `busy` when the helper ends, also if the lookup panics.
+    struct Running(&'static AtomicBool);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let timed_out = || ProbeError::new(ErrorCode::Timeout, "codex lookup timed out");
+    if busy.swap(true, Ordering::AcqRel) {
+        return Err(ProbeError::new(ErrorCode::Failed, "an earlier codex lookup is stuck"));
+    }
+    let running = Running(busy);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("find_codex".into())
+        .spawn(move || {
+            let _running = running;
+            // The probe gave up before this thread ran: start no stat nobody waits for.
+            let result = if Instant::now() >= deadline { Err(timed_out()) } else { lookup() };
+            let _ = tx.send(result);
+        })
+        .map_err(|e| ProbeError::new(ErrorCode::Failed, format!("codex lookup failed: {e}")))?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(timed_out()),
+        // The helper ended without an answer: it panicked, which is no timeout.
+        Err(RecvTimeoutError::Disconnected) => Err(ProbeError::new(ErrorCode::Failed, "codex lookup failed")),
+    }
+}
+
 /// CODEX_BIN, else PATH, else the login shell's PATH (desktop launches may
 /// lack it) — same order as the Python probe. Our working directory may be an
 /// untrusted checkout: codex_on_path keeps this lookup out of it, and running
 /// the children in `/` with only absolute PATH entries keeps their own
 /// lookups out of it and out of `/`.
-fn find_codex(deadline: Instant) -> Result<CodexBin, ProbeError> {
+fn find_codex_now(deadline: Instant) -> Result<CodexBin, ProbeError> {
     if let Ok(override_) = std::env::var("CODEX_BIN") {
         return codex_from_override(&override_);
     }
@@ -817,6 +870,90 @@ mod tests {
             let e = codex_from_override(value).err().unwrap();
             assert_eq!(e.code, ErrorCode::Missing, "{value:?}");
         }
+    }
+
+    // --- the codex lookup's deadline ---
+
+    fn codex_at(path: &str) -> Result<CodexBin, ProbeError> {
+        Ok(CodexBin { path: path.into(), child_path: None })
+    }
+
+    #[test]
+    fn a_stalled_lookup_times_out_by_its_deadline_and_holds_off_the_next() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        // The lookup blocks until `release` is dropped, as a stat on a hung mount blocks.
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let budget = Duration::from_millis(300);
+        let (result, elapsed) = promptly(move || {
+            let start = Instant::now();
+            let result = lookup_until(&BUSY, start + budget, move || {
+                let _ = stalled.recv();
+                codex_at("/bin/true")
+            });
+            (result, start.elapsed())
+        });
+        assert_eq!(result.err().expect("a stalled lookup finds nothing").code, ErrorCode::Timeout);
+        assert!(elapsed >= budget && elapsed < budget + Duration::from_millis(500), "took {elapsed:?}");
+
+        // While it is stuck, the next lookup fails at once and runs nothing.
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let start = Instant::now();
+        let result = lookup_until(&BUSY, start + Duration::from_secs(60), {
+            let ran = ran.clone();
+            move || {
+                ran.store(true, Ordering::SeqCst);
+                codex_at("/bin/true")
+            }
+        });
+        let e = result.err().expect("refused while the first is stuck");
+        assert_eq!((e.code, e.detail.as_str()), (ErrorCode::Failed, "an earlier codex lookup is stuck"));
+        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+        assert!(!ran.load(Ordering::SeqCst), "a refused lookup ran");
+
+        // Once the stuck one ends, lookups run again.
+        drop(release);
+        assert!(wait_until(100, || !BUSY.load(Ordering::Acquire)), "the stalled lookup never let go");
+        let found = lookup_until(&BUSY, Instant::now() + Duration::from_secs(60), || codex_at("/bin/sh"));
+        assert_eq!(found.unwrap().path, std::path::Path::new("/bin/sh"));
+    }
+
+    #[test]
+    fn a_lookup_past_its_deadline_runs_nothing() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let result = lookup_until(&BUSY, Instant::now(), {
+            let ran = ran.clone();
+            move || {
+                ran.store(true, Ordering::SeqCst);
+                codex_at("/bin/true")
+            }
+        });
+        assert_eq!(result.err().expect("past its deadline").code, ErrorCode::Timeout);
+        assert!(wait_until(100, || !BUSY.load(Ordering::Acquire)), "the helper never let go");
+        assert!(!ran.load(Ordering::SeqCst), "the lookup ran past its deadline");
+    }
+
+    #[test]
+    fn a_lookup_that_panics_fails_and_lets_the_next_one_run() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let result = promptly(|| lookup_until(&BUSY, Instant::now() + Duration::from_secs(60), || panic!("lookup")));
+        let e = result.err().expect("a panicked lookup finds nothing");
+        assert_eq!((e.code, e.detail.as_str()), (ErrorCode::Failed, "codex lookup failed"));
+        assert!(wait_until(100, || !BUSY.load(Ordering::Acquire)), "the panicked lookup never let go");
+        assert!(lookup_until(&BUSY, Instant::now() + Duration::from_secs(60), || codex_at("/bin/sh")).is_ok());
+    }
+
+    #[test]
+    fn find_codex_fails_at_once_while_an_earlier_lookup_is_stuck() {
+        // No other test looks codex up through LOOKING_UP.
+        assert!(!LOOKING_UP.swap(true, Ordering::AcqRel), "a lookup is running");
+        let start = Instant::now();
+        let result = find_codex(start + Duration::from_secs(60));
+        let elapsed = start.elapsed();
+        LOOKING_UP.store(false, Ordering::Release);
+        let e = result.err().expect("refused while the earlier lookup is stuck");
+        assert_eq!((e.code, e.detail.as_str()), (ErrorCode::Failed, "an earlier codex lookup is stuck"));
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     }
 
     #[test]
