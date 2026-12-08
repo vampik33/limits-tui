@@ -1223,7 +1223,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let spawn = |script| {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            Command::new("/bin/sh").args(["-c", script]).stdout(Stdio::null()).spawn().unwrap()
+            Command::new("/bin/sh").args(["-c", script]).current_dir("/").stdout(Stdio::null()).spawn().unwrap()
         };
         let (mut killed, mut exited) = (spawn("exec sleep 30"), spawn("exit 3"));
         let (killed_pid, exited_pid) = (killed.id() as libc::pid_t, exited.id() as libc::pid_t);

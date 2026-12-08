@@ -230,8 +230,8 @@ impl Children {
         }
     }
 
-    /// Spawn `cmd` in a process group of its own and record that group. The
-    /// child is only reaped through the handle, which forgets the group first,
+    /// Spawn `cmd` in `/` (LT-2) and in a process group of its own, and record
+    /// that group. The child is only reaped through the handle, which forgets the group first,
     /// so `kill_all` never signals a group id whose pid may have been reused.
     /// A child killed because `kill_all` has begun is still returned. Fails
     /// without spawning while `kill_all` has begun, or while an earlier child of
@@ -239,7 +239,7 @@ impl Children {
     /// whatever kept SIGKILL from ending it would most likely catch this one
     /// too.
     pub fn spawn(&'static self, cmd: &mut Command) -> std::io::Result<RegisteredChild> {
-        cmd.process_group(0);
+        cmd.current_dir("/").process_group(0);
         self.spawn_child(cmd).map(|child| RegisteredChild { children: self, child: Some(child) })
     }
 
@@ -480,13 +480,13 @@ impl Children {
 }
 
 /// A child `Children::spawn` started, in a process group of its own that stays
-/// recorded until the child is reaped. It is reaped only by `reap` or `kill`,
-/// or when dropped (as `kill`), each of which forgets the group first, so
+/// recorded until the child is reaped. It is reaped only by `kill` or when
+/// dropped (as `kill`), each of which forgets the group once it is empty, so
 /// while the handle holds the child its pid can't have been reused and is
 /// safe to signal as a process group id.
 pub struct RegisteredChild {
     children: &'static Children,
-    /// Taken by `reap`, `kill` or the drop.
+    /// Taken by `kill` or the drop.
     child: Option<Child>,
 }
 
@@ -520,15 +520,6 @@ impl RegisteredChild {
         has_exited(self.child())
     }
 
-    /// Forget its group, then wait for it to exit and reap it. Blocks until it
-    /// exits, and a member left in its group is no longer killed on quit: for a
-    /// child known to have exited with nothing left in its group. `kill`
-    /// otherwise.
-    pub fn reap(mut self) -> std::io::Result<ExitStatus> {
-        let mut child = self.child.take().expect("a RegisteredChild holds its child until it is consumed");
-        self.children.reap(&mut child)
-    }
-
     /// SIGKILL its process group, then reap it and return its status if it and
     /// the rest of its group exit within REAP_WAIT; otherwise a reaper thread
     /// reaps it later and None is returned (`Children::reap_killed`).
@@ -546,7 +537,7 @@ impl RegisteredChild {
 }
 
 impl Drop for RegisteredChild {
-    /// As `kill`, unless `reap` or `kill` took the child.
+    /// As `kill`, unless `kill` took the child.
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
             kill_and_reap(self.children, child);
@@ -1859,11 +1850,11 @@ mod tests {
 
     // --- RegisteredChild ---
 
-    /// `sh` with `script` spawned through `children`, which sets its process
-    /// group itself: the command doesn't.
+    /// `sh` with `script` spawned through `children`, which sets its working
+    /// directory and process group itself: the command doesn't.
     fn spawn_registered(children: &'static Children, script: &str) -> RegisteredChild {
         let mut cmd = sh(script);
-        cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null());
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
         let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
         children.spawn(&mut cmd).expect("cannot spawn")
     }
@@ -1888,7 +1879,10 @@ mod tests {
         let token = sleep_token("handlekill");
         let child = spawn_registered(&CHILDREN, &format!("sleep 30 {token} & exec sleep 30"));
         let pid = child.id();
-        assert!(wait_until(40, || !live_with(&token).is_empty()), "the background sleep never started");
+        // The leader's own command line holds the token until its exec: wait
+        // for another process, the background sleep.
+        let started = || live_with(&token).iter().any(|other| *other != pid.to_string());
+        assert!(wait_until(40, started), "the background sleep never started");
         let recorded = CHILDREN.contains(pid);
         let status = promptly(move || child.kill());
         assert!(recorded, "{pid} is not recorded");
@@ -1899,16 +1893,12 @@ mod tests {
     }
 
     #[test]
-    fn reap_forgets_the_group_and_reaps_the_child() {
+    fn spawn_runs_the_child_in_root() {
         static CHILDREN: Children = Children::new();
-        let child = spawn_registered(&CHILDREN, "exit 3");
-        let pid = child.id();
-        let recorded = CHILDREN.contains(pid);
-        let status = promptly(move || child.reap()).expect("cannot reap");
-        assert!(recorded, "{pid} is not recorded");
-        assert_eq!(status.code(), Some(3));
-        assert!(!CHILDREN.contains(pid), "{pid} is still recorded once reaped");
-        assert!(!is_our_zombie(pid as libc::pid_t), "{pid} was not reaped");
+        let child = spawn_registered(&CHILDREN, "exec sleep 30");
+        let cwd = std::fs::read_link(format!("/proc/{}/cwd", child.id()));
+        drop(child);
+        assert_eq!(cwd.expect("cannot read the child's cwd"), Path::new("/"));
     }
 
     #[test]
@@ -1917,7 +1907,10 @@ mod tests {
         let token = sleep_token("handledrop");
         let child = spawn_registered(&CHILDREN, &format!("sleep 30 {token} & exec sleep 30"));
         let pid = child.id();
-        assert!(wait_until(40, || !live_with(&token).is_empty()), "the background sleep never started");
+        // The leader's own command line holds the token until its exec: wait
+        // for another process, the background sleep.
+        let started = || live_with(&token).iter().any(|other| *other != pid.to_string());
+        assert!(wait_until(40, started), "the background sleep never started");
         promptly(move || drop(child));
         assert!(!CHILDREN.contains(pid), "{pid} is still recorded once dropped");
         assert!(!is_our_zombie(pid as libc::pid_t), "{pid} was not reaped");
@@ -1963,7 +1956,7 @@ mod tests {
     fn take_stdin_and_stdout_hand_over_the_pipes_once() {
         static CHILDREN: Children = Children::new();
         let mut cmd = Command::new("cat");
-        cmd.current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
             CHILDREN.spawn(&mut cmd).expect("cannot spawn")
@@ -1980,9 +1973,9 @@ mod tests {
             stdout.read_to_end(&mut out).expect("cannot read");
             out
         });
-        let status = promptly(move || child.reap()).expect("cannot reap");
+        let status = promptly(move || child.kill());
         assert_eq!(again, (false, false), "a pipe was handed over twice");
         assert_eq!(echoed, b"ping");
-        assert!(status.success());
+        assert_eq!(status.and_then(|s| s.code()), Some(0));
     }
 }
