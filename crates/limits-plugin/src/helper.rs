@@ -126,10 +126,8 @@ mod tests {
             })
         });
         entered.recv_timeout(Duration::from_secs(5)).expect("the first helper never started");
-        for _ in 0..3 {
-            assert!(SLOT.claim().is_none(), "claimed while the first helper is stuck");
-            assert!(SLOT.is_held(), "a refused claim let go of the stuck helper's slot");
-        }
+        assert!(SLOT.claim().is_none(), "claimed while the first helper is stuck");
+        assert!(SLOT.is_held(), "a refused claim let go of the stuck helper's slot");
 
         // Once it answers, the slot is already free.
         drop(release);

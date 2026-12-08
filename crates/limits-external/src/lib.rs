@@ -131,19 +131,15 @@ pub fn discover() -> Discovery {
 /// holds `slot`, `root` is skipped without starting another.
 fn discover_with(root: PathBuf, slot: &'static OneAtATime, timeout: Duration) -> Discovery {
     let label = root.display().to_string();
-    let reason = match slot.claim() {
-        None => "an earlier plugin discovery is stuck".to_string(),
-        Some(turn) => {
-            let deadline = Instant::now() + timeout;
-            match run_until("discover_plugins", deadline, turn, move || discover_in(&root, deadline)) {
-                Ok(found) => return found,
-                Err(HelperError::TimedOut) => "plugin discovery timed out".to_string(),
-                Err(HelperError::Spawn(e)) => format!("plugin discovery could not start: {e}"),
-                Err(HelperError::Panicked) => "plugin discovery failed".to_string(),
-            }
-        }
-    };
-    Discovery { providers: Vec::new(), skipped: vec![(label, reason)] }
+    let found = slot.claim().ok_or_else(|| "an earlier plugin discovery is stuck".to_string()).and_then(|turn| {
+        let deadline = Instant::now() + timeout;
+        run_until("discover_plugins", deadline, turn, move || discover_in(&root, deadline)).map_err(|e| match e {
+            HelperError::TimedOut => "plugin discovery timed out".to_string(),
+            HelperError::Spawn(e) => format!("plugin discovery could not start: {e}"),
+            HelperError::Panicked => "plugin discovery failed".to_string(),
+        })
+    });
+    found.unwrap_or_else(|reason| Discovery { providers: Vec::new(), skipped: vec![(label, reason)] })
 }
 
 /// The plugin directory: `env` (LIMITS_TUI_PLUGIN_DIR) when set and not
