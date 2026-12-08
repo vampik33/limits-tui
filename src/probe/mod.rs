@@ -101,6 +101,52 @@ impl ProbeError {
 
 pub type ProbeResult = Result<FetchOk, ProbeError>;
 
+/// How often a source that spawns a process or hits the network is polled.
+pub const DEFAULT_POLL: Duration = Duration::from_secs(5 * 60);
+
+/// How the TUI shows a source's name.
+pub struct Brand {
+    pub icon: &'static str,
+    pub name: &'static str,
+    /// Truecolor RGB, so a provider doesn't depend on the UI toolkit.
+    pub rgb: (u8, u8, u8),
+}
+
+/// A hidden argv[1] mode for a provider's own child processes: the argument,
+/// and the function that takes the rest of argv and returns the exit code.
+pub type HiddenMode = (&'static str, fn(&[std::ffi::OsString]) -> i32);
+
+/// One usage source shown by the TUI and `--once`: a plugin. `fetch` runs on a
+/// worker thread and is bounded like every probe (see the probe rules).
+pub trait Provider: Sync {
+    /// Lower-case name that starts the source's `--once` line.
+    fn id(&self) -> &'static str;
+    fn brand(&self) -> Brand;
+    /// Longest wait between fetches; it also caps the error backoff.
+    fn poll(&self) -> Duration {
+        DEFAULT_POLL
+    }
+    /// `Some(secs)`: data whose `fetched_at` is older than this renders dimmed
+    /// (a source whose data carries its own age). `None`: cached data renders
+    /// dimmed while the last refresh failed.
+    fn stale_after(&self) -> Option<i64> {
+        None
+    }
+    /// Shown instead of the `NoData` label when nothing is cached.
+    fn no_data_hint(&self) -> Option<&'static str> {
+        None
+    }
+    /// Environment variables the provider reads, for `--help`.
+    fn env_vars(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Dispatched from `main` before any flag is parsed.
+    fn hidden_mode(&self) -> Option<HiddenMode> {
+        None
+    }
+    fn fetch(&self) -> ProbeResult;
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
