@@ -18,16 +18,19 @@ A cargo workspace: the `limits-tui` binary at the root, one crate per plugin in 
 
 - `src/main.rs`: CLI flags, `--help`, `--once`, the event loop, and `providers()`, the plugin registry (row order):
   `builtins()` plus the external plugins `crates/limits-external` finds (protocol in `docs/plugins.md`).
-  Each provider is an optional dependency behind a cargo feature of the same name (`claude`, `codex`, `devin`, all on
-  by default). `src/ui.rs`: drawing, one row per provider.
+  Each provider is an optional dependency behind a cargo feature of the same name (`claude`, `codex`, `devin`, and
+  `external` for plugin discovery; all on by default). `src/ui.rs`: drawing, one row per provider.
 - `crates/limits-plugin`: the base plugin. `lib.rs` holds the `Provider` trait (id, brand, poll, staleness, `--help`
   env vars, hidden argv mode, `fetch`), the result types (`FetchOk`, `ProbeError`), JSON and timeout helpers, bounded
   file reads, safe `PATH` handling and `kill_children()`; `child.rs` runs child processes with deadlines and kills
   their process groups (`CHILDREN` registry; `CHILDREN.spawn` hands back a `RegisteredChild`, reaped only through its
   `reap`/`kill` or its drop, which forget the group first); `helper.rs` runs blocking work (a stat or read that a stalled
-  filesystem can hang) on a helper thread under a deadline (`run_until`), with `OneAtATime` to refuse more while one is stuck. Its `test-support` feature (provider crates' dev-dependencies only)
-  exposes `test_support` and the `child.rs` test hooks.
+  filesystem can hang) on a helper thread under a deadline (`run_until`), with `OneAtATime` to refuse more while one
+  is stuck. Its `test-support` feature (provider crates' dev-dependencies only) exposes `test_support` and the
+  `child.rs` test hooks.
 - `crates/limits-claude`, `crates/limits-codex`, `crates/limits-devin`: one `Provider` impl each.
+- `crates/limits-external`: discovers external plugins in `LIMITS_TUI_PLUGIN_DIR` (skips any writable by group or
+  others) and wraps each as a `Provider`; `examples/plugins/demo` is the sample plugin `verify.sh run` installs.
 - `tests/resolve_child.rs`: checks that the binary's hidden `__resolve` mode (the DNS lookup child the Devin probe
   spawns) is dispatched from `main`.
 
