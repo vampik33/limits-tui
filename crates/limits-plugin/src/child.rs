@@ -1029,25 +1029,11 @@ mod tests {
         // script is open for writing while it is held, so the child inherits
         // none, and other tests' forks and script writes wait only briefly.
         let forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-        let (mut forked, forked_tx) = std::io::pipe().unwrap();
+        let (mut cmd, mut forked) = stalling("exec sleep 30", Duration::from_secs(2));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut cmd = sh("exec sleep 30");
             cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
-            let fd = forked_tx.as_raw_fd();
-            // SAFETY: the hook runs in the forked child before exec and only
-            // makes async-signal-safe calls (write, nanosleep); it allocates
-            // nothing. `fd` stays open in the child: `forked_tx` outlives
-            // the spawn.
-            unsafe {
-                cmd.pre_exec(move || {
-                    libc::write(fd, b"f".as_ptr().cast(), 1);
-                    std::thread::sleep(Duration::from_secs(2));
-                    Ok(())
-                });
-            }
             let spawned = CHILDREN.spawn_child(&mut cmd, later());
-            drop(forked_tx);
             let _ = tx.send(spawned.and_then(|mut child| CHILDREN.reap(&mut child)));
         });
         let mut byte = [0u8; 1];
@@ -1074,6 +1060,12 @@ mod tests {
         let status = status.expect("the stalled spawn failed");
         assert_eq!(status.signal(), Some(libc::SIGKILL), "the stalled spawn's child ended with {status:?}");
         assert!(CHILDREN.lock().live.is_empty());
+    }
+
+    /// Whether `children` has no spawn in flight and no child recorded.
+    fn settled(children: &Children) -> bool {
+        let groups = children.lock();
+        groups.spawning.is_empty() && groups.live.is_empty()
     }
 
     /// `sh` with `script`, its spawn stalled for `stall` after the fork, as
@@ -1130,11 +1122,7 @@ mod tests {
         assert_eq!(refused, None, "a program whose spawn is stalled was spawned again");
         assert_eq!(other.as_deref(), Some(&b"ran\n"[..]), "another program was held up by a stalled spawn");
 
-        let settled = || {
-            let groups = CHILDREN.lock();
-            groups.spawning.is_empty() && groups.live.is_empty()
-        };
-        assert!(wait_until(100, settled), "the stalled spawn's child was never reaped");
+        assert!(wait_until(100, || settled(&CHILDREN)), "the stalled spawn's child was never reaped");
         assert!(!CHILDREN.is_stuck("/bin/sh".as_ref()), "the program is still refused once its spawn returned");
         assert!(wait_until(40, || live_with(&token).is_empty()), "the stalled spawn's child outlived it");
     }
@@ -1158,11 +1146,7 @@ mod tests {
         };
         assert_eq!(spawned.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
         assert!(elapsed < budget + Duration::from_millis(500), "spawn waited {elapsed:?} for a stalled spawn");
-        let settled = || {
-            let groups = CHILDREN.lock();
-            groups.spawning.is_empty() && groups.live.is_empty()
-        };
-        assert!(wait_until(100, settled), "the stalled spawn's child was never reaped");
+        assert!(wait_until(100, || settled(&CHILDREN)), "the stalled spawn's child was never reaped");
         assert!(wait_until(40, || live_with(&token).is_empty()), "the stalled spawn's child outlived it");
     }
 

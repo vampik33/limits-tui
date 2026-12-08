@@ -456,13 +456,15 @@ pub fn fetch() -> ProbeResult {
 fn read_rate_limits(codex: &CodexBin, deadline: Instant) -> ProbeResult {
     let mut child =
         CHILDREN.spawn(&mut app_server_command(codex, std::env::var_os("PATH").as_deref()), deadline).map_err(|e| {
-            // Refused, not missing: codex may be installed all the same.
-            if e.kind() == std::io::ErrorKind::ResourceBusy {
-                ProbeError::new(ErrorCode::Failed, "an earlier codex app-server is stuck")
-            } else if e.kind() == std::io::ErrorKind::TimedOut {
-                ProbeError::new(ErrorCode::Timeout, "codex app-server did not start in time")
-            } else {
-                ProbeError::new(ErrorCode::Missing, format!("cannot start codex: {e}"))
+            match e.kind() {
+                // Refused, not missing: codex may be installed all the same.
+                std::io::ErrorKind::ResourceBusy => {
+                    ProbeError::new(ErrorCode::Failed, "an earlier codex app-server is stuck")
+                }
+                std::io::ErrorKind::TimedOut => {
+                    ProbeError::new(ErrorCode::Timeout, "codex app-server did not start in time")
+                }
+                _ => ProbeError::new(ErrorCode::Missing, format!("cannot start codex: {e}")),
             }
         })?;
 
