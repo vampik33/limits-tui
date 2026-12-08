@@ -10,6 +10,10 @@
 #          TUI in a private tmux server must draw its frame, survive "r", and exit 0 on "q".
 #          Then quit-kills: with a fake codex (CODEX_BIN) that never answers, "q" must also kill
 #          the fake and the background job in its process group.
+#          Then plugin: with LIMITS_TUI_PLUGIN_DIR holding a copy of examples/plugins/demo, --once
+#          must print its line and the TUI its row; made group-writable, it must be skipped.
+#          These steps run with LIMITS_TUI_PLUGIN_DIR set to an empty private directory otherwise, so
+#          plugins you have installed don't change what they expect.
 #          The captured screens are the evidence: target/verify/screen-*.txt
 #
 # One PASS/FAIL line per step; the first FAIL stops the run with the tail of that step's log.
@@ -22,6 +26,7 @@ out="$repo/target/verify"
 bin="" # set by build(): the executable cargo reports, wherever the target dir is
 sockdir="" # set by tui(): a private directory (mktemp -d, mode 0700) for the tmux socket
 sock=""    # set by tui(): the tmux socket inside sockdir
+scratch="" # set by run_tier(): a private directory (mktemp -d, mode 0700) for plugin directories
 tiers="${1:-all}"
 
 case "$tiers" in quick | run | all) ;; *)
@@ -34,6 +39,7 @@ cd "$repo" || exit 2
 mkdir -p "$out"
 
 cleanup() {
+  [ -z "$scratch" ] || rm -rf "$scratch"
   [ -n "$sockdir" ] || return 0
   tmux -S "$sock" kill-server 2>/dev/null || true
   rm -rf "$sockdir"
@@ -79,7 +85,7 @@ quick() {
 features() {
   local f
   cargo clippy -p limits-plugin -- -D warnings || return
-  for f in "" claude codex devin; do
+  for f in "" claude codex devin external; do
     echo "== features: ${f:-none}"
     cargo clippy -p limits-tui --all-targets --no-default-features ${f:+--features "$f"} -- -D warnings || return
     cargo test -p limits-tui --no-default-features ${f:+--features "$f"} || return
@@ -246,6 +252,39 @@ EOF
   echo "PASS quit-kills ($((SECONDS - t0))s)"
 }
 
+# A plugin, through the real binary: a copy of examples/plugins/demo in a private plugin directory
+# must add a "demo: " line to --once and a Demo row to the TUI; made writable by its group, it
+# must be skipped with that reason and add nothing.
+plugin() {
+  local log="$out/plugin.log" t0=$SECONDS dir="$scratch/plugins" q d line
+  : >"$log"
+  mkdir -m 700 "$dir" && cp -R "$repo/examples/plugins/demo" "$dir/demo" &&
+    chmod 755 "$dir/demo" "$dir/demo/fetch" && chmod 644 "$dir/demo/plugin.json" ||
+    fail plugin "$log" "cannot copy the demo plugin"
+  LIMITS_TUI_PLUGIN_DIR="$dir" timeout 90 "$bin" --once >"$out/plugin-once.log" 2>&1 ||
+    fail plugin "$out/plugin-once.log" "--once exited non-zero or timed out"
+  [ "$(wc -l <"$out/plugin-once.log")" -eq 4 ] || fail plugin "$out/plugin-once.log" "expected exactly 4 lines"
+  line=$(tail -n 1 "$out/plugin-once.log")
+  [[ $line =~ ^demo:\ 5h=40%\ \(resets\ [0-9]+\)\ plan=demo$ ]] ||
+    fail plugin "$out/plugin-once.log" "last line is not the demo plugin's: $line"
+  printf -v q %q "$bin"
+  printf -v d %q "$dir"
+  tmux -S "$sock" respawn-pane -k -t v "exec env LIMITS_TUI_PLUGIN_DIR=$d $q" >>"$log" 2>&1 ||
+    fail plugin "$log" "tmux could not start the app"
+  wait_for_screen "$out/screen-plugin.txt" "limits" "Claude" "Codex" "Devin" "Demo" "40%" "demo" "q quit" >>"$log" ||
+    fail plugin "$log" "no Demo row"
+  tmux -S "$sock" send-keys -t v q
+  wait_pane_dead || fail plugin "$log" "still running 5 s after q"
+  [ "$(dead_status)" = 0 ] || fail plugin "$log" "exit status $(dead_status) after q"
+  chmod 775 "$dir/demo" || fail plugin "$log" "cannot make the demo plugin group-writable"
+  LIMITS_TUI_PLUGIN_DIR="$dir" timeout 90 "$bin" --once >"$out/plugin-skipped.log" 2>&1 ||
+    fail plugin "$out/plugin-skipped.log" "--once exited non-zero or timed out"
+  grep -qx "plugin demo: demo: writable by group or others" "$out/plugin-skipped.log" ||
+    fail plugin "$out/plugin-skipped.log" "a group-writable plugin was not skipped with its reason"
+  if grep -q "^demo: " "$out/plugin-skipped.log"; then fail plugin "$out/plugin-skipped.log" "a group-writable plugin ran"; fi
+  echo "PASS plugin ($((SECONDS - t0))s) screen: $out/screen-plugin.txt"
+}
+
 # cargo build; bin = the limits-tui executable named in its compiler-artifact message, so a
 # target dir set anywhere (CARGO_TARGET_DIR, build.target-dir, build.target) is honoured.
 build() {
@@ -262,10 +301,14 @@ build() {
 run_tier() {
   need cargo
   need tmux
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/limits-tui-verify.XXXXXXXX") || fail deps /dev/null "mktemp -d failed"
+  mkdir -m 700 "$scratch/no-plugins" || fail deps /dev/null "cannot make $scratch/no-plugins"
+  export LIMITS_TUI_PLUGIN_DIR="$scratch/no-plugins"
   step build build
   once
   tui
   quit_kills
+  plugin
 }
 
 case "$tiers" in

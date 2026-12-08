@@ -15,8 +15,8 @@ const AFTER_RESET: i64 = 15;
 /// Width the `--help` env line wraps at.
 const HELP_WIDTH: usize = 60;
 
-/// The providers the app shows, in row order: one per enabled provider feature.
-fn providers() -> Vec<&'static dyn Provider> {
+/// The built-in providers, in row order: one per enabled provider feature.
+fn builtins() -> Vec<&'static dyn Provider> {
     let providers: &[&'static dyn Provider] = &[
         #[cfg(feature = "claude")]
         &limits_claude::Claude,
@@ -27,6 +27,48 @@ fn providers() -> Vec<&'static dyn Provider> {
     ];
     providers.to_vec()
 }
+
+/// The providers the app shows, in row order: the built-in ones, then the
+/// plugins (feature `external`), found once.
+fn providers() -> Vec<&'static dyn Provider> {
+    merge(builtins(), discovered().0.clone())
+}
+
+/// The plugins found, and `(folder, reason)` for each one left out.
+type Discovered = (Vec<&'static dyn Provider>, Vec<(String, String)>);
+
+fn discovered() -> &'static Discovered {
+    static FOUND: std::sync::OnceLock<Discovered> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        #[cfg(feature = "external")]
+        {
+            let found = limits_external::discover();
+            (found.providers.into_iter().map(|p| p as &dyn Provider).collect(), found.skipped)
+        }
+        #[cfg(not(feature = "external"))]
+        (Vec::new(), Vec::new())
+    })
+}
+
+/// `builtins` with a plugin of the same id in that built-in's row, then the
+/// other plugins in their order.
+fn merge(builtins: Vec<&'static dyn Provider>, mut plugins: Vec<&'static dyn Provider>) -> Vec<&'static dyn Provider> {
+    let mut rows: Vec<_> = builtins
+        .into_iter()
+        .map(|b| match plugins.iter().position(|p| p.id() == b.id()) {
+            Some(i) => plugins.remove(i),
+            None => b,
+        })
+        .collect();
+    rows.extend(plugins);
+    rows
+}
+
+/// Environment variables the app itself reads, for `--help`.
+const APP_ENV_VARS: &[&str] = &[
+    #[cfg(feature = "external")]
+    limits_external::PLUGIN_DIR_ENV,
+];
 
 /// Result of one probe fetch, tagged with its source's index in `App::sources`.
 struct FetchMsg {
@@ -176,15 +218,20 @@ fn poll_wait(app: &App, now: Instant) -> Duration {
 /// One non-interactive snapshot for `--once` / unscripted checks (and for
 /// terminals that can't host a TUI). Prints one line per source.
 fn run_once() {
+    for (folder, reason) in &discovered().1 {
+        eprintln!("{}", printable(&format!("plugin {folder}: {reason}")));
+    }
     for provider in providers() {
         println!("{}", once_line(provider.id(), &provider.fetch()));
     }
 }
 
-/// `--help`: the providers' names and the environment variables they read.
-fn help_text(providers: &[&'static dyn Provider]) -> String {
+/// `--help`: the providers' names and the environment variables they and the
+/// app (`app_vars`) read.
+fn help_text(providers: &[&'static dyn Provider], app_vars: &[&str]) -> String {
     let names: Vec<&str> = providers.iter().map(|p| p.brand().name).collect();
-    let vars: Vec<&str> = providers.iter().flat_map(|p| p.env_vars()).copied().collect();
+    let vars: Vec<&str> =
+        providers.iter().flat_map(|p| p.env_vars()).copied().chain(app_vars.iter().copied()).collect();
     let mut env = String::from("Runs fine over SSH.");
     if !vars.is_empty() {
         env.push_str(&format!(" Env: {}.", vars.join(", ")));
@@ -257,7 +304,8 @@ fn printable(text: &str) -> String {
 fn main() -> std::io::Result<()> {
     // First, so no argument of the Devin probe's lookup child can read as a flag.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    for (arg, run) in providers().iter().filter_map(|p| p.hidden_mode()) {
+    // Built-ins only: plugins have no hidden mode, and a child must not scan the plugin directory.
+    for (arg, run) in builtins().iter().filter_map(|p| p.hidden_mode()) {
         if args.get(1).is_some_and(|a| a == arg) {
             std::process::exit(run(&args[2..]));
         }
@@ -267,7 +315,7 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!("{}", help_text(&providers()));
+        println!("{}", help_text(&providers(), APP_ENV_VARS));
         return Ok(());
     }
 
@@ -434,7 +482,7 @@ mod tests {
 
     #[test]
     fn registry_has_exactly_the_enabled_features_in_order() {
-        let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
+        let ids: Vec<_> = builtins().iter().map(|p| p.id()).collect();
         let want: Vec<_> = [
             ("claude", cfg!(feature = "claude")),
             ("codex", cfg!(feature = "codex")),
@@ -449,7 +497,7 @@ mod tests {
     #[test]
     fn help_text_with_no_providers_says_so() {
         assert_eq!(
-            help_text(&[]),
+            help_text(&[], &[]),
             "limits-tui — usage limits in one TUI (no providers built in)\n\
              \n\
              Usage: limits-tui [--once]\n\
@@ -462,10 +510,30 @@ mod tests {
 
     #[test]
     fn help_text_without_env_vars_has_no_env_list() {
-        let help = help_text(&fakes()[..1]);
+        let help = help_text(&fakes()[..1], &[]);
         assert!(help.starts_with("limits-tui — Alpha usage limits in one TUI\n"), "{help}");
         assert!(help.ends_with("\nRuns fine over SSH."), "{help}");
-        assert!(help_text(&[]).ends_with("\nRuns fine over SSH."));
+        assert!(help_text(&[], &[]).ends_with("\nRuns fine over SSH."));
+    }
+
+    #[test]
+    fn help_text_lists_the_apps_own_env_vars_after_the_providers() {
+        let help = help_text(&fakes()[..1], &["APP_VAR"]);
+        assert!(help.ends_with("\nRuns fine over SSH. Env: APP_VAR."), "{help}");
+        assert_eq!(APP_ENV_VARS.contains(&"LIMITS_TUI_PLUGIN_DIR"), cfg!(feature = "external"));
+    }
+
+    #[test]
+    fn a_plugin_takes_the_row_of_the_built_in_with_its_id_and_the_rest_follow() {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| &FAKES[i] as &dyn Provider);
+        static B_PLUGIN: Fake = Fake { id: "b", name: "Plugin", percent: 0.0 };
+        let rows = merge(vec![a, b, c], vec![d, &B_PLUGIN]);
+        let names: Vec<_> = rows.iter().map(|p| p.brand().name).collect();
+        assert_eq!(names, ["Alpha", "Plugin", "Charlie", "Delta"]);
+        let names: Vec<_> = merge(vec![a], Vec::new()).iter().map(|p| p.brand().name).collect();
+        assert_eq!(names, ["Alpha"]);
+        let names: Vec<_> = merge(Vec::new(), vec![d]).iter().map(|p| p.brand().name).collect();
+        assert_eq!(names, ["Delta"]);
     }
 
     #[test]
@@ -648,7 +716,7 @@ mod tests {
         const DEVIN: usize = 2;
 
         fn app_at(now: Instant) -> App {
-            let mut app = App::new(providers());
+            let mut app = App::new(builtins());
             for s in app.sources.iter_mut() {
                 s.state.next_at = now + Duration::from_secs(60);
             }
@@ -732,18 +800,18 @@ mod tests {
 
         #[test]
         fn registry_keeps_the_row_order_ids_and_the_resolve_mode() {
-            let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
+            let ids: Vec<_> = builtins().iter().map(|p| p.id()).collect();
             assert_eq!(ids, ["claude", "codex", "devin"]);
-            let modes: Vec<_> = providers().iter().filter_map(|p| p.hidden_mode()).map(|(arg, _)| arg).collect();
+            let modes: Vec<_> = builtins().iter().filter_map(|p| p.hidden_mode()).map(|(arg, _)| arg).collect();
             assert_eq!(modes, [limits_devin::RESOLVE_ARG]);
-            let polls: Vec<_> = providers().iter().map(|p| p.poll()).collect();
+            let polls: Vec<_> = builtins().iter().map(|p| p.poll()).collect();
             assert_eq!(polls, [Duration::from_secs(15), DEFAULT_POLL, DEFAULT_POLL]);
         }
 
         #[test]
         fn help_text_is_unchanged_for_the_built_in_providers() {
             assert_eq!(
-                help_text(&providers()),
+                help_text(&builtins(), &[]),
                 "limits-tui — Claude / Codex / Devin usage limits in one TUI\n\
                  \n\
                  Usage: limits-tui [--once]\n\

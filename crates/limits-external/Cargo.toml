@@ -1,0 +1,15 @@
+[package]
+name = "limits-external"
+description = "limits-tui provider plugins as separate programs: discovery, trust checks and the JSON protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs.workspace = true
+libc.workspace = true
+limits-plugin.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+limits-plugin = { workspace = true, features = ["test-support"] }

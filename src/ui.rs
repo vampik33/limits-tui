@@ -290,7 +290,7 @@ mod tests {
             let mut codex = SourceState::new(DEFAULT_POLL);
             codex.last = Some(last);
             codex.error = Some(ProbeError::new(ErrorCode::NotSignedIn, "detail"));
-            let mut app = App::new(crate::providers());
+            let mut app = App::new(crate::builtins());
             app.sources[1].state = codex;
 
             // Rows: border, padding, Claude, Codex.
@@ -335,7 +335,7 @@ mod tests {
 
         #[test]
         fn built_in_rows_keep_their_order() {
-            let rows = screen(&App::new(crate::providers()), 8);
+            let rows = screen(&App::new(crate::builtins()), 8);
             assert!(rows[2].contains("Claude") && rows[3].contains("Codex") && rows[4].contains("Devin"), "{rows:?}");
         }
     }
