@@ -245,7 +245,8 @@ pub fn read_small_file(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 /// Paths whose read helper hasn't returned yet.
-static READING: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+static READING: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// A claim on a path in READING, released when dropped (also if a read panics).
 pub(super) struct ReadClaim(std::path::PathBuf);
@@ -254,17 +255,13 @@ impl ReadClaim {
     /// `None` while an earlier read of `path` is still running.
     pub(super) fn new(path: &std::path::Path) -> Option<Self> {
         let mut reading = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if reading.iter().any(|p| p == path) {
-            return None;
-        }
-        reading.push(path.to_path_buf());
-        Some(Self(path.to_path_buf()))
+        reading.insert(path.to_path_buf()).then(|| Self(path.to_path_buf()))
     }
 }
 
 impl Drop for ReadClaim {
     fn drop(&mut self) {
-        READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|p| *p != self.0);
+        READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
     }
 }
 
@@ -291,8 +288,12 @@ fn read_until(
         drop(claim);
         let _ = tx.send(result);
     })?;
-    rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        .unwrap_or_else(|_| Err(Error::new(ErrorKind::TimedOut, "file read timed out")))
+    match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Error::new(ErrorKind::TimedOut, "file read timed out")),
+        // The helper ended without an answer: it panicked, which is no timeout.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::other("file read helper failed")),
+    }
 }
 
 /// Probe timeout from env var `var` (seconds, may be fractional), else
@@ -1305,7 +1306,7 @@ mod tests {
         let path = scratch.path("f");
         let err =
             read_until(&path, std::time::Instant::now() + Duration::from_secs(5), |_| panic!("boom")).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert!(wait_until(500, || !READING.lock().unwrap().contains(&path)), "the claim is released");
     }
 }
