@@ -90,7 +90,6 @@ impl Resolver for ChildResolver {
         let millis = u64::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args).args([RESOLVE_ARG, &host_port, &millis.to_string()]);
-        die_with_parent(&mut cmd);
         inherit_safe_path(&mut cmd, self.path.as_deref());
         let output = run_bounded(&mut cmd, end).unwrap_or_default();
         if Instant::now() >= end {
@@ -271,38 +270,6 @@ fn resolve_with(
         return 1;
     }
     0
-}
-
-/// Makes the child of `cmd` get SIGKILL when the thread that spawns it exits
-/// (Linux: PR_SET_PDEATHSIG). That thread waits in run_bounded until the child
-/// is reaped, or has been sent SIGKILL and left to a reaper thread, so the
-/// signal only fires when the whole process goes without quitting (a quit
-/// kills the lookup's group first: kill_children), say on a signal, or as one
-/// more SIGKILL to that unreaped child; without it the child would run on to
-/// its own timeout.
-fn die_with_parent(cmd: &mut Command) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: the closure runs in the forked child before exec. It calls
-        // only prctl and getppid, which are async-signal-safe, and builds its
-        // errors from errno without allocating.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // The parent died before prctl, so the signal will never come.
-                if libc::getppid() != parent {
-                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cmd;
 }
 
 /// This binary, to run as the lookup child. `/proc/self/exe` still runs it
