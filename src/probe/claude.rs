@@ -1,16 +1,20 @@
 //! Claude usage: read the capture file written by the claude-limits-tap
 //! statusLine wrapper. Pure file read — no network, no credentials.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
-    Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, json_f64, read_small_file, unix_now,
+    Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, json_f64, read_small_file_until,
+    unix_now,
 };
 
 pub const STATE_FILE: &str = ".local/state/herdr-claude-limits/rate_limits.json";
 
 /// The capture file is a cheap local read.
 const CLAUDE_POLL: Duration = Duration::from_secs(15);
+/// How long the capture read may take: a local file normally reads in
+/// microseconds, so only a stalled filesystem gets near this.
+const CAPTURE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Claude data older than this renders dimmed.
 pub const CLAUDE_STALE_SECS: i64 = 15 * 60;
 
@@ -81,10 +85,13 @@ pub fn fetch() -> ProbeResult {
 }
 
 fn fetch_from(path: &std::path::Path, now: i64) -> ProbeResult {
-    let text = match read_small_file(path) {
+    let text = match read_small_file_until(path, Instant::now() + CAPTURE_READ_TIMEOUT) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ProbeError::new(ErrorCode::NoData, "no capture yet"));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(ProbeError::new(ErrorCode::Timeout, e.to_string()));
         }
         Err(e) => return Err(ProbeError::new(ErrorCode::Failed, e.to_string())),
     };
@@ -475,5 +482,21 @@ mod tests {
     fn fractional_window_fields_are_read() {
         let w = fetch_text(r#"{"five_hour":{"used_percentage":"42.5","resets_at":1800000000.9}}"#).unwrap();
         assert_eq!((w.windows[0].used_percent, w.windows[0].resets_at), (42.5, 1_800_000_000));
+    }
+
+    #[test]
+    fn a_stuck_capture_read_is_a_timeout() {
+        let scratch = Scratch::new("claude-stuck-read");
+        let path = scratch.path("rate_limits.json");
+        std::fs::write(&path, CAPTURE).unwrap();
+        // A helper still stuck reading this path, as on a stalled filesystem.
+        let held = crate::probe::ReadClaim::new(&path).unwrap();
+        let err = promptly({
+            let path = path.clone();
+            move || fetch_from(&path, unix_now()).err().expect("a stuck read is an error")
+        });
+        assert_eq!(err.code, ErrorCode::Timeout);
+        drop(held);
+        assert!(fetch_from(&path, unix_now()).is_ok());
     }
 }
