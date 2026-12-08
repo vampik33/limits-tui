@@ -185,7 +185,7 @@ pub fn live_with(token: &str) -> Vec<String> {
 /// of it were stuck, until dropped; None if that read is already held.
 pub fn claim_read(path: &std::path::Path) -> Option<impl Sized> {
     let slot = crate::HelperSlot::new(path)?;
-    Some((slot, crate::TargetClaim::new(path)?))
+    Some((slot, crate::Claimed::new(crate::Claim::Read(path.to_path_buf(), crate::link_target(path)))?))
 }
 
 /// JSON number tokens an f64 can't tell from a nearby int (a rounded
