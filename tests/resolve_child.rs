@@ -1,6 +1,7 @@
 //! The real binary's hidden `__resolve` mode: the DNS lookup child the Devin
 //! probe runs. Unit tests call `resolve_main`'s logic directly; these check
-//! that `main` dispatches to it.
+//! that `main` dispatches to it. The mode exists only with the `devin` feature.
+#![cfg(feature = "devin")]
 
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};

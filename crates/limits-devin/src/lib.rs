@@ -857,7 +857,7 @@ mod tests {
         let path = scratch.path("credentials.toml");
         std::fs::write(&path, CREDENTIALS).unwrap();
         // A helper still stuck reading this path, as on a stalled filesystem.
-        let held = limits_plugin::ReadClaim::new(&path).unwrap();
+        let held = limits_plugin::test_support::claim_read(&path).unwrap();
         let err = promptly({
             let path = path.clone();
             move || read_credentials(&path, far()).err()

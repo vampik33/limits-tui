@@ -145,7 +145,7 @@ stopped at `DEVIN_LIMITS_TIMEOUT` instead of running on in the background.
 `master` only accepts pull requests. Before opening one, run the checks:
 
 ```sh
-.claude/skills/verify/verify.sh quick   # cargo fmt --check, clippy -D warnings, cargo test, feature builds
+.claude/skills/verify/verify.sh quick   # cargo fmt --check, clippy -D warnings, cargo test, feature builds and their tests
 .claude/skills/verify/verify.sh         # also runs the real binary and drives the TUI in tmux (needs tmux)
 ```
 
@@ -155,8 +155,11 @@ probes share (child processes with deadlines, bounded file reads, a safe `PATH`)
 
 To add a service: create `crates/limits-<name>` depending on `limits-plugin` (and on it with the `test-support`
 feature under `[dev-dependencies]` for the shared test helpers), implement `Provider`, then add an optional
-dependency and a feature for it in the root `Cargo.toml` and a `#[cfg(feature = "<name>")]` line in `providers()`
-in `src/main.rs`, which sets the row order.
+dependency and a feature for it in the root `Cargo.toml` (and add it to `default` there) and a
+`#[cfg(feature = "<name>")]` line in `providers()` in `src/main.rs`, which sets the row order. Add the feature to the
+`for f in ...` loop of the `features` step in `.claude/skills/verify/verify.sh`, and update the built-in-provider
+tests in `src/main.rs` (registry order, `--help` text) and their `#[cfg(all(feature = ...))]` gate, which lists
+every provider feature.
 
 ## License
 

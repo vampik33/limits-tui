@@ -169,11 +169,18 @@ pub fn draw(f: &mut Frame, app: &App) {
 mod tests {
     use super::*;
     use crate::tests::fakes;
+    // The tests gated on every provider feature check the built-in providers'
+    // rows; the rest run in every build.
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     use limits_claude::{CLAUDE_STALE_SECS, Claude};
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     use limits_codex::Codex;
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     use limits_devin::Devin;
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     use limits_plugin::{DEFAULT_POLL, ErrorCode, FetchOk, ProbeError, UsageWindow};
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     fn cached(resets_in: i64, fetched_ago: i64) -> FetchOk {
         let now = unix_now();
         FetchOk {
@@ -184,6 +191,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     fn row_text(provider: &dyn Provider, last: Option<FetchOk>, error: Option<ErrorCode>) -> String {
         let mut state = SourceState::new(DEFAULT_POLL);
         state.last = last;
@@ -191,6 +199,7 @@ mod tests {
         source_row(provider, &state).spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn codex_cached_with_auth_error_shows_not_signed_in() {
         let text = row_text(&Codex, Some(cached(3600, 60)), Some(ErrorCode::NotSignedIn));
@@ -199,6 +208,7 @@ mod tests {
         assert!(text.contains("ago"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn codex_cached_with_generic_error_shows_update_failed() {
         let text = row_text(&Codex, Some(cached(3600, 60)), Some(ErrorCode::Failed));
@@ -206,12 +216,14 @@ mod tests {
         assert!(text.contains("ago"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn devin_cached_with_timeout_shows_timeout() {
         let text = row_text(&Devin, Some(cached(3600, 60)), Some(ErrorCode::Timeout));
         assert!(text.contains("timeout"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn codex_expired_windows_with_auth_error_shows_not_signed_in() {
         let text = row_text(&Codex, Some(cached(-10, 600)), Some(ErrorCode::NotSignedIn));
@@ -219,6 +231,7 @@ mod tests {
         assert!(text.contains("not signed in"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn claude_fresh_with_error_shows_update_failed_without_age() {
         let text = row_text(&Claude, Some(cached(3600, 60)), Some(ErrorCode::Failed));
@@ -226,6 +239,7 @@ mod tests {
         assert!(!text.contains("ago"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn claude_stale_with_error_shows_label_and_age() {
         let text = row_text(&Claude, Some(cached(3600, CLAUDE_STALE_SECS + 60)), Some(ErrorCode::Failed));
@@ -233,6 +247,7 @@ mod tests {
         assert!(text.contains("ago"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn cached_without_error_shows_no_error_label() {
         for provider in [&Claude as &dyn Provider, &Codex, &Devin] {
@@ -244,6 +259,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn error_label_is_visible_on_a_narrow_terminal() {
         let mut last = cached(3 * 3600, 600);
@@ -261,6 +277,7 @@ mod tests {
         assert!(row.contains("not signed in"), "{row}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn extreme_capture_times_render_without_overflow() {
         for fetched_at in [i64::MIN, i64::MIN + 1, i64::MAX] {
@@ -271,12 +288,14 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn no_cache_with_auth_error_shows_not_signed_in() {
         let text = row_text(&Codex, None, Some(ErrorCode::NotSignedIn));
         assert!(text.contains("not signed in"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn no_data_hint_replaces_the_label_only_for_a_provider_that_has_one() {
         let text = row_text(&Claude, None, Some(ErrorCode::NoData));
@@ -287,6 +306,7 @@ mod tests {
         assert!(text.contains("unavailable") && !text.contains("session"), "{text}");
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn old_data_dims_only_a_provider_with_stale_after() {
         let old = || Some(cached(3600, CLAUDE_STALE_SECS + 60));
@@ -304,6 +324,13 @@ mod tests {
     }
 
     #[test]
+    fn draws_the_frame_with_no_sources() {
+        let rows = screen(&App::new(Vec::new()), 8);
+        assert!(rows[0].contains("limits"), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("refresh") && r.contains("quit")), "{rows:?}");
+    }
+
+    #[test]
     fn draws_one_row_per_provider_in_order() {
         for n in [1, 4] {
             let app = App::new(fakes().into_iter().take(n).collect());
@@ -317,6 +344,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn built_in_rows_keep_their_order() {
         let rows = screen(&App::new(crate::providers()), 8);

@@ -56,10 +56,16 @@ thread_local! {
 pub struct Pipe {
     stdout: ChildStdout,
     /// EOF or a read error; a closed pipe is no longer polled.
-    pub closed: bool,
+    closed: bool,
 }
 
 impl Pipe {
+    /// Whether the pipe is closed: EOF, a read error, or no O_NONBLOCK (then
+    /// it was never read).
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
     pub fn new(stdout: ChildStdout) -> Self {
         let fd = stdout.as_raw_fd();
         // SAFETY: `fd` is the open read end owned by `stdout`; F_GETFL/F_SETFL

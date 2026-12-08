@@ -3,9 +3,9 @@
 #
 #   .claude/skills/verify/verify.sh [quick|run|all]   (default: all)
 #
-#   quick  cargo fmt --check, clippy (-D warnings), cargo test (the whole workspace), then clippy on
-#          the binary with no provider feature and with each one alone, and on the base plugin
-#          without its test hooks
+#   quick  cargo fmt --check, clippy (-D warnings), cargo test (the whole workspace), then clippy
+#          (tests included) and the tests of the binary with no provider feature and with each one
+#          alone, and clippy on the base plugin without its test hooks
 #   run    build, then run the real binary: --once must print the three source lines, and the
 #          TUI in a private tmux server must draw its frame, survive "r", and exit 0 on "q".
 #          Then quit-kills: with a fake codex (CODEX_BIN) that never answers, "q" must also kill
@@ -73,14 +73,16 @@ quick() {
   step features features
 }
 
-# The builds the default features hide: the binary with no provider and with each one alone, and
-# limits-plugin without test-support (a provider's dev-dependency turns it on in workspace builds).
+# The builds the default features hide: the binary with no provider and with each one alone (clippy
+# on its code and tests, then its tests), and limits-plugin without test-support (a provider's
+# dev-dependency turns it on in workspace builds).
 features() {
   local f
   cargo clippy -p limits-plugin -- -D warnings || return
   for f in "" claude codex devin; do
     echo "== features: ${f:-none}"
-    cargo clippy -p limits-tui --no-default-features ${f:+--features "$f"} -- -D warnings || return
+    cargo clippy -p limits-tui --all-targets --no-default-features ${f:+--features "$f"} -- -D warnings || return
+    cargo test -p limits-tui --no-default-features ${f:+--features "$f"} || return
   done
 }
 

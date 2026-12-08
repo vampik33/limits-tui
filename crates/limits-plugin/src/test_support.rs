@@ -167,6 +167,12 @@ pub fn live_with(token: &str) -> Vec<String> {
         .collect()
 }
 
+/// Holds `path` as if an earlier read of it were stuck, until dropped; None
+/// if it is already held.
+pub fn claim_read(path: &std::path::Path) -> Option<impl Sized> {
+    crate::ReadClaim::new(path)
+}
+
 /// JSON number tokens an f64 can't tell from a nearby int (a rounded
 /// fraction, one past either i64 bound) and the i64 bounds written with
 /// exponents, each with what json_int reads from it. For the raw-reply

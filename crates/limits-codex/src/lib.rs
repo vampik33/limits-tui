@@ -308,7 +308,7 @@ impl Rpc {
         let stdin = child.stdin.take().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdout"))?;
         let stdout = Pipe::new(stdout);
-        if stdout.closed {
+        if stdout.closed() {
             return Err(ProbeError::new(ErrorCode::Failed, "cannot read codex app-server output without blocking"));
         }
         Ok(Self { stdin, stdout, pending: Vec::new(), deadline })
@@ -350,7 +350,7 @@ impl Rpc {
             if self.pending.len() > RPC_LINE_CAP {
                 return Err(ProbeError::new(ErrorCode::Failed, "codex app-server sent an over-long line"));
             }
-            if self.stdout.closed || ended {
+            if self.stdout.closed() || ended {
                 if self.pending.is_empty() {
                     return Err(ProbeError::new(ErrorCode::Failed, "codex app-server exited"));
                 }

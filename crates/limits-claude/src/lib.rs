@@ -490,7 +490,7 @@ mod tests {
         let path = scratch.path("rate_limits.json");
         std::fs::write(&path, CAPTURE).unwrap();
         // A helper still stuck reading this path, as on a stalled filesystem.
-        let held = limits_plugin::ReadClaim::new(&path).unwrap();
+        let held = limits_plugin::test_support::claim_read(&path).unwrap();
         let err = promptly({
             let path = path.clone();
             move || fetch_from(&path, unix_now()).err().expect("a stuck read is an error")

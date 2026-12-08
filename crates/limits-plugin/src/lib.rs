@@ -245,7 +245,7 @@ static READING: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// A claim on a path in READING, released when dropped (also if a read panics).
-pub struct ReadClaim(std::path::PathBuf);
+pub(crate) struct ReadClaim(std::path::PathBuf);
 
 impl ReadClaim {
     /// `None` while an earlier read of `path` is still running.

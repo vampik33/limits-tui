@@ -203,15 +203,19 @@ fn help_text(providers: &[&'static dyn Provider]) -> String {
         line.push_str(word);
     }
     lines.push(line);
+    let title = if names.is_empty() {
+        "usage limits in one TUI (no providers built in)".to_string()
+    } else {
+        format!("{} usage limits in one TUI", names.join(" / "))
+    };
     format!(
-        "limits-tui — {} usage limits in one TUI\n\
+        "limits-tui — {title}\n\
          \n\
          Usage: limits-tui [--once]\n\
          \n\
          Keys: r refresh all · q / Esc / Ctrl-C quit\n\
          \n\
          {}",
-        names.join(" / "),
         lines.join("\n")
     )
 }
@@ -308,20 +312,22 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     }
 }
 
-// The tests check the built-in providers' rows, order and `--help`.
-#[cfg(all(test, not(all(feature = "claude", feature = "codex", feature = "devin"))))]
-compile_error!("the tests need every provider feature: run them with the default features");
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use limits_plugin::{Brand, DEFAULT_POLL, ErrorCode, UsageWindow};
 
+    // The tests gated on every provider feature check the built-in providers
+    // (their rows, order and `--help`); the rest run in every build.
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     const CLAUDE: usize = 0;
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     const CODEX: usize = 1;
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     const DEVIN: usize = 2;
 
     /// An app with every source due a minute after `now`.
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     fn app_at(now: Instant) -> App {
         let mut app = App::new(providers());
         for s in app.sources.iter_mut() {
@@ -342,6 +348,7 @@ mod tests {
         assert!(!src.updating);
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn poll_wait_checks_often_while_a_probe_runs() {
         let now = Instant::now();
@@ -352,12 +359,14 @@ mod tests {
         assert_eq!(poll_wait(&app, now), PROBE_CHECK);
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn poll_wait_is_one_second_when_idle() {
         let now = Instant::now();
         assert_eq!(poll_wait(&app_at(now), now), Duration::from_secs(1));
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn poll_wait_is_short_for_a_due_fetch_but_never_zero() {
         let now = Instant::now();
@@ -368,6 +377,7 @@ mod tests {
         assert_eq!(poll_wait(&app, now), Duration::from_millis(10));
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn busy_overdue_source_does_not_pin_the_wakeup() {
         let now = Instant::now();
@@ -383,6 +393,7 @@ mod tests {
         assert_eq!(next_wakeup(&app), Some(app.sources[CODEX].state.next_at));
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn busy_source_due_soon_does_not_shorten_the_probe_check() {
         let now = Instant::now();
@@ -392,6 +403,7 @@ mod tests {
         assert_eq!(poll_wait(&app, now), PROBE_CHECK);
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn idle_overdue_source_still_wakes_at_once_beside_a_busy_one() {
         let now = Instant::now();
@@ -405,6 +417,7 @@ mod tests {
         assert_eq!(poll_wait(&app, now), Duration::from_millis(40));
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn all_sources_busy_waits_probe_check() {
         let now = Instant::now();
@@ -520,6 +533,7 @@ mod tests {
         FAKES.iter().map(|f| f as &dyn Provider).collect()
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn registry_keeps_the_row_order_ids_and_the_resolve_mode() {
         let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
@@ -530,6 +544,7 @@ mod tests {
         assert_eq!(polls, [Duration::from_secs(15), DEFAULT_POLL, DEFAULT_POLL]);
     }
 
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
     #[test]
     fn help_text_is_unchanged_for_the_built_in_providers() {
         assert_eq!(
@@ -542,6 +557,34 @@ mod tests {
              \n\
              Runs fine over SSH. Env: CODEX_BIN, CODEX_LIMITS_TIMEOUT,\n\
              DEVIN_CREDENTIALS, DEVIN_LIMITS_TIMEOUT."
+        );
+    }
+
+    #[test]
+    fn registry_has_exactly_the_enabled_features_in_order() {
+        let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
+        let want: Vec<_> = [
+            ("claude", cfg!(feature = "claude")),
+            ("codex", cfg!(feature = "codex")),
+            ("devin", cfg!(feature = "devin")),
+        ]
+        .into_iter()
+        .filter_map(|(id, on)| on.then_some(id))
+        .collect();
+        assert_eq!(ids, want);
+    }
+
+    #[test]
+    fn help_text_with_no_providers_says_so() {
+        assert_eq!(
+            help_text(&[]),
+            "limits-tui — usage limits in one TUI (no providers built in)\n\
+             \n\
+             Usage: limits-tui [--once]\n\
+             \n\
+             Keys: r refresh all · q / Esc / Ctrl-C quit\n\
+             \n\
+             Runs fine over SSH."
         );
     }
 
