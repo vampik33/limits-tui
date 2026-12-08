@@ -1,0 +1,14 @@
+[package]
+name = "limits-codex"
+description = "limits-tui provider: Codex usage through codex app-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+limits-plugin.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+limits-plugin = { workspace = true, features = ["test-support"] }

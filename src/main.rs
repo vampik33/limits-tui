@@ -1,11 +1,10 @@
-mod probe;
 mod ui;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use probe::{FetchOk, ProbeError, ProbeResult, Provider, unix_now};
+use limits_plugin::{FetchOk, ProbeError, ProbeResult, Provider, unix_now};
 
 const PROBE_RETRY: Duration = Duration::from_secs(60);
 /// A running probe answers through a channel that `event::poll` can't watch,
@@ -16,9 +15,19 @@ const AFTER_RESET: i64 = 15;
 /// Width the `--help` env line wraps at.
 const HELP_WIDTH: usize = 60;
 
-/// The providers the app shows, in row order.
+/// The providers the app shows, in row order: one per enabled provider feature.
+// One cfg'd push per feature: vec![] can't take a cfg per element.
+#[allow(clippy::vec_init_then_push)]
 fn providers() -> Vec<&'static dyn Provider> {
-    vec![&probe::claude::Claude, &probe::codex::Codex, &probe::devin::Devin]
+    #[allow(unused_mut)] // with no provider feature enabled
+    let mut providers: Vec<&'static dyn Provider> = Vec::new();
+    #[cfg(feature = "claude")]
+    providers.push(&limits_claude::Claude);
+    #[cfg(feature = "codex")]
+    providers.push(&limits_codex::Codex);
+    #[cfg(feature = "devin")]
+    providers.push(&limits_devin::Devin);
+    providers
 }
 
 /// Result of one probe fetch, tagged with its source's index in `App::sources`.
@@ -263,7 +272,7 @@ fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal);
     // Probes still running are on detached threads that die with us.
-    probe::kill_children();
+    limits_plugin::kill_children();
     ratatui::restore();
     result
 }
@@ -299,10 +308,14 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     }
 }
 
+// The tests check the built-in providers' rows, order and `--help`.
+#[cfg(all(test, not(all(feature = "claude", feature = "codex", feature = "devin"))))]
+compile_error!("the tests need every provider feature: run them with the default features");
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use probe::{Brand, DEFAULT_POLL, ErrorCode, UsageWindow};
+    use limits_plugin::{Brand, DEFAULT_POLL, ErrorCode, UsageWindow};
 
     const CLAUDE: usize = 0;
     const CODEX: usize = 1;
@@ -512,7 +525,7 @@ mod tests {
         let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
         assert_eq!(ids, ["claude", "codex", "devin"]);
         let modes: Vec<_> = providers().iter().filter_map(|p| p.hidden_mode()).map(|(arg, _)| arg).collect();
-        assert_eq!(modes, [probe::devin::RESOLVE_ARG]);
+        assert_eq!(modes, [limits_devin::RESOLVE_ARG]);
         let polls: Vec<_> = providers().iter().map(|p| p.poll()).collect();
         assert_eq!(polls, [Duration::from_secs(15), DEFAULT_POLL, DEFAULT_POLL]);
     }

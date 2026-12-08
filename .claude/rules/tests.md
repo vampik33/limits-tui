@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/**"
+  - "crates/**"
 ---
 
 # Test rules

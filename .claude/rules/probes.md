@@ -1,6 +1,6 @@
 ---
 paths:
-  - "src/probe/**"
+  - "crates/**"
 ---
 
 # Probe rules

@@ -6,8 +6,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::probe::{Provider, unix_now};
 use crate::{App, SourceState};
+use limits_plugin::{Provider, unix_now};
 
 const METER_W: usize = 12;
 const NAME_W: usize = 8;
@@ -87,7 +87,7 @@ fn source_row(provider: &dyn Provider, state: &SourceState) -> Line<'static> {
             // terminal can't clip it, and a sign-in problem doesn't look like
             // ordinary staleness.
             if let Some(e) = error {
-                let msg = if e.code == crate::probe::ErrorCode::Failed { "update failed" } else { e.code.label() };
+                let msg = if e.code == limits_plugin::ErrorCode::Failed { "update failed" } else { e.code.label() };
                 spans.push(Span::styled(format!("{msg}  ·  "), dim_style()));
             }
             let live: Vec<_> = data.windows.iter().filter(|w| w.resets_at > now).collect();
@@ -120,7 +120,7 @@ fn source_row(provider: &dyn Provider, state: &SourceState) -> Line<'static> {
         }
         (None, Some(e)) => {
             let msg = match provider.no_data_hint() {
-                Some(hint) if e.code == crate::probe::ErrorCode::NoData => hint,
+                Some(hint) if e.code == limits_plugin::ErrorCode::NoData => hint,
                 _ => e.code.label(),
             };
             spans.push(Span::styled(msg, dim_style()));
@@ -168,11 +168,11 @@ pub fn draw(f: &mut Frame, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::claude::{CLAUDE_STALE_SECS, Claude};
-    use crate::probe::codex::Codex;
-    use crate::probe::devin::Devin;
-    use crate::probe::{DEFAULT_POLL, ErrorCode, FetchOk, ProbeError, UsageWindow};
     use crate::tests::fakes;
+    use limits_claude::{CLAUDE_STALE_SECS, Claude};
+    use limits_codex::Codex;
+    use limits_devin::Devin;
+    use limits_plugin::{DEFAULT_POLL, ErrorCode, FetchOk, ProbeError, UsageWindow};
 
     fn cached(resets_in: i64, fetched_ago: i64) -> FetchOk {
         let now = unix_now();

@@ -1,0 +1,14 @@
+[package]
+name = "limits-plugin"
+description = "The limits-tui base plugin: the Provider trait and the helpers probes share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+
+[features]
+# Test hooks and helpers for provider crates' tests: enable it from [dev-dependencies] only.
+test-support = []

@@ -661,16 +661,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "limits-claude"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "limits-plugin",
+ "serde_json",
+]
+
+[[package]]
+name = "limits-codex"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "limits-plugin",
+ "serde_json",
+]
+
+[[package]]
+name = "limits-devin"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "libc",
+ "limits-plugin",
+ "serde_json",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "limits-plugin"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "limits-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "dirs",
- "libc",
+ "limits-claude",
+ "limits-codex",
+ "limits-devin",
+ "limits-plugin",
  "ratatui",
- "serde_json",
- "toml",
- "ureq",
 ]
 
 [[package]]
