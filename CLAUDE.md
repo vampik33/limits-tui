@@ -22,7 +22,8 @@ A cargo workspace: the `limits-tui` binary at the root, one crate per plugin in 
 - `crates/limits-plugin`: the base plugin. `lib.rs` holds the `Provider` trait (id, brand, poll, staleness, `--help`
   env vars, hidden argv mode, `fetch`), the result types (`FetchOk`, `ProbeError`), JSON and timeout helpers, bounded
   file reads, safe `PATH` handling and `kill_children()`; `child.rs` runs child processes with deadlines and kills
-  their process groups (`CHILDREN` registry). Its `test-support` feature (provider crates' dev-dependencies only)
+  their process groups (`CHILDREN` registry; `CHILDREN.spawn` hands back a `RegisteredChild`, reaped only through its
+  `reap`/`kill` or its drop, which forget the group first). Its `test-support` feature (provider crates' dev-dependencies only)
   exposes `test_support` and the `child.rs` test hooks.
 - `crates/limits-claude`, `crates/limits-codex`, `crates/limits-devin`: one `Provider` impl each.
 - `tests/resolve_child.rs`: checks that the binary's hidden `__resolve` mode (the DNS lookup child the Devin probe

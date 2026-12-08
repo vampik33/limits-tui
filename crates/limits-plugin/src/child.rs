@@ -9,13 +9,13 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Most bytes of a bounded child's output kept: the last ones, where the
 /// answer follows anything printed before it (a login config's own output).
-pub const OUTPUT_CAP: usize = 64 * 1024;
+pub(crate) const OUTPUT_CAP: usize = 64 * 1024;
 /// How long a bounded child's stdout may stay open after the child exits
 /// before the background jobs it left holding it are killed.
 const EXIT_GRACE: Duration = Duration::from_millis(100);
@@ -33,7 +33,7 @@ const SPAWN_WAIT: Duration = Duration::from_millis(500);
 /// ignores signals (a hung NFS or FUSE mount, a stuck device), which can last
 /// indefinitely, so waiting longer would only hold the probe's result past its
 /// deadline. Too short only starts a reaper thread that isn't needed.
-pub const REAP_WAIT: Duration = Duration::from_millis(250);
+pub(crate) const REAP_WAIT: Duration = Duration::from_millis(250);
 /// How often a reaper thread checks whether the group of the exited leader it
 /// waits on has emptied: a stuck member gives no signal when it ends.
 const GROUP_POLL: Duration = Duration::from_millis(200);
@@ -219,7 +219,7 @@ struct Leader {
 }
 
 impl Children {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             groups: Mutex::new(Groups { live: Vec::new(), leaders: Vec::new(), closed: false, spawning: 0 }),
             spawn_done: Condvar::new(),
@@ -230,6 +230,19 @@ impl Children {
         }
     }
 
+    /// Spawn `cmd` in a process group of its own and record that group. The
+    /// child is only reaped through the handle, which forgets the group first,
+    /// so `kill_all` never signals a group id whose pid may have been reused.
+    /// A child killed because `kill_all` has begun is still returned. Fails
+    /// without spawning while `kill_all` has begun, or while an earlier child of
+    /// the same program is stuck (`is_stuck`), with ErrorKind::ResourceBusy:
+    /// whatever kept SIGKILL from ending it would most likely catch this one
+    /// too.
+    pub fn spawn(&'static self, cmd: &mut Command) -> std::io::Result<RegisteredChild> {
+        cmd.process_group(0);
+        self.spawn_child(cmd).map(|child| RegisteredChild { children: self, child: Some(child) })
+    }
+
     /// Spawn `cmd`, which must set `process_group(0)`, and record its group.
     /// The spawn runs outside the lock, counted in `spawning`; its child is
     /// recorded under the lock, and if `kill_all` has begun by then, its group
@@ -237,11 +250,9 @@ impl Children {
     /// killed by it, killed by its own spawn, or never spawned. Only a spawn
     /// still stalled in exec when `kill_all` stops waiting (SPAWN_WAIT) and the
     /// process exits can leave a child that outlives the quit. A killed child is
-    /// still returned, for the caller to reap through `reap`. Fails without
-    /// spawning while an earlier child of the same program is stuck
-    /// (`is_stuck`), with ErrorKind::ResourceBusy: whatever kept SIGKILL from
-    /// ending it would most likely catch this one too.
-    pub fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
+    /// still returned, for the caller to reap through `reap`. Fails as `spawn`
+    /// does.
+    pub(crate) fn spawn_child(&self, cmd: &mut Command) -> std::io::Result<Child> {
         {
             let mut groups = self.lock();
             if groups.closed {
@@ -283,7 +294,7 @@ impl Children {
     /// Forget `child`'s group, then reap it. Forgetting comes first, so
     /// `kill_all` never signals a group id whose leader was reaped and whose
     /// pid may have been reused.
-    pub fn reap(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
+    pub(crate) fn reap(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
         let pid = child.id() as libc::pid_t;
         {
             let mut groups = self.lock();
@@ -313,7 +324,7 @@ impl Children {
     /// group isn't checked, only the leader. The group scan reads all of
     /// /proc, which a loaded host can slow: one begun before REAP_WAIT ends
     /// may still end after it, so this returns by REAP_WAIT plus that scan.
-    pub fn reap_killed(&'static self, mut child: Child) -> Option<ExitStatus> {
+    pub(crate) fn reap_killed(&'static self, mut child: Child) -> Option<ExitStatus> {
         let group = child.id() as libc::pid_t;
         let end = Instant::now() + REAP_WAIT;
         loop {
@@ -468,6 +479,92 @@ impl Children {
     }
 }
 
+/// A child `Children::spawn` started, in a process group of its own that stays
+/// recorded until the child is reaped. It is reaped only by `reap` or `kill`,
+/// or when dropped (as `kill`), each of which forgets the group first, so
+/// while the handle holds the child its pid can't have been reused and is
+/// safe to signal as a process group id.
+pub struct RegisteredChild {
+    children: &'static Children,
+    /// Taken by `reap`, `kill` or the drop.
+    child: Option<Child>,
+}
+
+impl RegisteredChild {
+    fn child(&self) -> &Child {
+        self.child.as_ref().expect("a RegisteredChild holds its child until it is consumed")
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("a RegisteredChild holds its child until it is consumed")
+    }
+
+    /// The child's pid, which is also its process group id.
+    pub fn id(&self) -> u32 {
+        self.child().id()
+    }
+
+    /// Its stdin, if piped and not taken yet.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child_mut().stdin.take()
+    }
+
+    /// Its stdout, if piped and not taken yet.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child_mut().stdout.take()
+    }
+
+    /// Whether it has exited, without reaping it: its pid stays reserved, so
+    /// it is still safe to signal as a process group id.
+    pub fn has_exited(&self) -> std::io::Result<bool> {
+        has_exited(self.child())
+    }
+
+    /// Forget its group, then wait for it to exit and reap it. Blocks until it
+    /// exits, and a member left in its group is no longer killed on quit: for a
+    /// child known to have exited with nothing left in its group. `kill`
+    /// otherwise.
+    pub fn reap(mut self) -> std::io::Result<ExitStatus> {
+        let mut child = self.child.take().expect("a RegisteredChild holds its child until it is consumed");
+        self.children.reap(&mut child)
+    }
+
+    /// SIGKILL its process group, then reap it and return its status if it and
+    /// the rest of its group exit within REAP_WAIT; otherwise a reaper thread
+    /// reaps it later and None is returned (`Children::reap_killed`).
+    pub fn kill(mut self) -> Option<ExitStatus> {
+        let child = self.child.take().expect("a RegisteredChild holds its child until it is consumed");
+        kill_and_reap(self.children, child)
+    }
+
+    /// Test hook: `Children::hold_reap` for this child, in the registry that
+    /// spawned it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_reap(&self) -> std::sync::mpsc::Sender<()> {
+        self.children.hold_reap(self.id())
+    }
+}
+
+impl Drop for RegisteredChild {
+    /// As `kill`, unless `reap` or `kill` took the child.
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            kill_and_reap(self.children, child);
+        }
+    }
+}
+
+/// SIGKILL `child`'s group, then `children.reap_killed` it.
+fn kill_and_reap(children: &'static Children, child: Child) -> Option<ExitStatus> {
+    // SAFETY: killpg only sends a signal. `child` leads the group spawn
+    // created with process_group(0), and only reap_killed below reaps it, so
+    // its pid, and with it the group id, cannot have been reused.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    children.reap_killed(child)
+}
+
 /// What `run_bounded_timed` got from a child.
 pub struct BoundedRun {
     /// The last OUTPUT_CAP bytes of its stdout.
@@ -520,7 +617,7 @@ fn run_bounded_with(children: &'static Children, cmd: &mut Command, deadline: In
 fn run_bounded_timed_with(children: &'static Children, cmd: &mut Command, deadline: Instant) -> Option<BoundedRun> {
     // A non-interactive shell keeps its background jobs in this group.
     cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
-    let mut child = children.spawn(cmd).ok()?;
+    let mut child = children.spawn_child(cmd).ok()?;
     let mut output = BoundedOutput::new(child.stdout.take().expect("stdout is piped"));
 
     // (A) Wait for the child itself, not for stdout to close; failing to
@@ -558,7 +655,7 @@ fn run_bounded_timed_with(children: &'static Children, cmd: &mut Command, deadli
 
 /// Whether `child` has exited, without reaping it: its pid stays reserved, so
 /// it is still safe to signal as a process group id.
-pub fn has_exited(child: &Child) -> std::io::Result<bool> {
+pub(crate) fn has_exited(child: &Child) -> std::io::Result<bool> {
     // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill in.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is a valid, writable siginfo_t; WNOWAIT leaves the child
@@ -828,7 +925,7 @@ mod tests {
                     Ok(())
                 });
             }
-            let spawned = CHILDREN.spawn(&mut cmd);
+            let spawned = CHILDREN.spawn_child(&mut cmd);
             drop(forked_tx);
             let _ = tx.send(spawned.and_then(|mut child| CHILDREN.reap(&mut child)));
         });
@@ -952,7 +1049,7 @@ mod tests {
             let mut cmd = sh("exec sleep 30");
             cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
         };
         let (release, spawned) = hold_next_reap();
         let other = std::thread::spawn(spawn).join().unwrap();
@@ -1066,7 +1163,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1102,7 +1199,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1138,7 +1235,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1249,7 +1346,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            children.spawn(cmd).expect("cannot spawn")
+            children.spawn_child(cmd).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1429,7 +1526,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1758,5 +1855,134 @@ mod tests {
         assert!(
             run_bounded_timed_with(&CHILDREN, &mut sh("echo ran"), Instant::now() + Duration::from_secs(5)).is_none()
         );
+    }
+
+    // --- RegisteredChild ---
+
+    /// `sh` with `script` spawned through `children`, which sets its process
+    /// group itself: the command doesn't.
+    fn spawn_registered(children: &'static Children, script: &str) -> RegisteredChild {
+        let mut cmd = sh(script);
+        cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null());
+        let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+        children.spawn(&mut cmd).expect("cannot spawn")
+    }
+
+    #[test]
+    fn spawn_puts_the_child_in_a_process_group_of_its_own() {
+        static CHILDREN: Children = Children::new();
+        let child = spawn_registered(&CHILDREN, "exec sleep 30");
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: getpgid only reads the process group id of `pid`.
+        let group = unsafe { libc::getpgid(pid) };
+        let recorded = CHILDREN.contains(pid as u32);
+        drop(child);
+        assert_eq!(group, pid, "the child is not the leader of a group of its own");
+        assert!(recorded, "{pid} is not recorded");
+    }
+
+    #[test]
+    fn kill_forgets_the_group_and_reaps_the_child() {
+        use std::os::unix::process::ExitStatusExt;
+        static CHILDREN: Children = Children::new();
+        let token = sleep_token("handlekill");
+        let child = spawn_registered(&CHILDREN, &format!("sleep 30 {token} & exec sleep 30"));
+        let pid = child.id();
+        assert!(wait_until(40, || !live_with(&token).is_empty()), "the background sleep never started");
+        let recorded = CHILDREN.contains(pid);
+        let status = promptly(move || child.kill());
+        assert!(recorded, "{pid} is not recorded");
+        assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGKILL));
+        assert!(!CHILDREN.contains(pid), "{pid} is still recorded once reaped");
+        assert!(!is_our_zombie(pid as libc::pid_t), "{pid} was not reaped");
+        assert!(live_with(&token).is_empty(), "a member of the group survived the kill");
+    }
+
+    #[test]
+    fn reap_forgets_the_group_and_reaps_the_child() {
+        static CHILDREN: Children = Children::new();
+        let child = spawn_registered(&CHILDREN, "exit 3");
+        let pid = child.id();
+        let recorded = CHILDREN.contains(pid);
+        let status = promptly(move || child.reap()).expect("cannot reap");
+        assert!(recorded, "{pid} is not recorded");
+        assert_eq!(status.code(), Some(3));
+        assert!(!CHILDREN.contains(pid), "{pid} is still recorded once reaped");
+        assert!(!is_our_zombie(pid as libc::pid_t), "{pid} was not reaped");
+    }
+
+    #[test]
+    fn dropping_the_handle_kills_the_group_and_reaps_the_child() {
+        static CHILDREN: Children = Children::new();
+        let token = sleep_token("handledrop");
+        let child = spawn_registered(&CHILDREN, &format!("sleep 30 {token} & exec sleep 30"));
+        let pid = child.id();
+        assert!(wait_until(40, || !live_with(&token).is_empty()), "the background sleep never started");
+        promptly(move || drop(child));
+        assert!(!CHILDREN.contains(pid), "{pid} is still recorded once dropped");
+        assert!(!is_our_zombie(pid as libc::pid_t), "{pid} was not reaped");
+        assert!(live_with(&token).is_empty(), "a member of the group survived the drop");
+    }
+
+    #[test]
+    fn has_exited_leaves_the_child_unreaped_and_recorded() {
+        static CHILDREN: Children = Children::new();
+        let child = spawn_registered(&CHILDREN, "exit 0");
+        let pid = child.id();
+        let exited = wait_until(40, || child.has_exited().unwrap_or(false));
+        let unreaped = is_our_zombie(pid as libc::pid_t);
+        let recorded = CHILDREN.contains(pid);
+        let status = promptly(move || child.kill());
+        assert!(exited, "{pid} never exited");
+        assert!(unreaped, "has_exited reaped {pid}");
+        assert!(recorded, "{pid} was forgotten before it was reaped");
+        assert_eq!(status.and_then(|s| s.code()), Some(0));
+        assert!(!CHILDREN.contains(pid));
+    }
+
+    /// A kill the child outlasts (held as if in uninterruptible sleep) leaves
+    /// it to a reaper thread: still recorded until then, so a quit can kill it.
+    #[test]
+    fn kill_leaves_a_held_child_recorded_until_its_reaper_reaps_it() {
+        static CHILDREN: Children = Children::new();
+        let child = spawn_registered(&CHILDREN, "exec sleep 30");
+        let pid = child.id();
+        let release = child.hold_reap();
+        let status = promptly(move || child.kill());
+        let recorded = CHILDREN.contains(pid);
+        let unreaped = wait_until(200, || is_our_zombie(pid as libc::pid_t));
+        drop(release);
+        assert_eq!(status, None, "a held child was reaped");
+        assert!(recorded, "{pid} was forgotten before it was reaped");
+        assert!(unreaped, "{pid} was reaped while held, or never killed");
+        assert!(wait_until(40, || !CHILDREN.contains(pid)), "{pid} is still recorded once released");
+        assert!(wait_until(40, || !is_our_zombie(pid as libc::pid_t)), "the reaper never reaped {pid}");
+    }
+
+    #[test]
+    fn take_stdin_and_stdout_hand_over_the_pipes_once() {
+        static CHILDREN: Children = Children::new();
+        let mut cmd = Command::new("cat");
+        cmd.current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = {
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            CHILDREN.spawn(&mut cmd).expect("cannot spawn")
+        };
+        let (stdin, stdout) = (child.take_stdin(), child.take_stdout());
+        let again = (child.take_stdin().is_some(), child.take_stdout().is_some());
+        let mut stdin = stdin.expect("stdin is piped");
+        let mut stdout = stdout.expect("stdout is piped");
+        let echoed = promptly(move || {
+            use std::io::Write;
+            stdin.write_all(b"ping").expect("cannot write");
+            drop(stdin);
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).expect("cannot read");
+            out
+        });
+        let status = promptly(move || child.reap()).expect("cannot reap");
+        assert_eq!(again, (false, false), "a pipe was handed over twice");
+        assert_eq!(echoed, b"ping");
+        assert!(status.success());
     }
 }

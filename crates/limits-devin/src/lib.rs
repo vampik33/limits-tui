@@ -653,7 +653,8 @@ mod tests {
     /// child is reaped, the lookup starts it again.
     #[test]
     fn lookup_is_not_started_again_while_an_earlier_one_is_stuck() {
-        use limits_plugin::child::{CHILDREN, REAP_WAIT, hold_next_reap};
+        use limits_plugin::child::{CHILDREN, hold_next_reap};
+        use limits_plugin::test_support::REAP_WAIT;
         let scratch = Scratch::new("resolveagain");
         // A program of its own: while it is stuck, CHILDREN refuses it, here
         // to no other test.
