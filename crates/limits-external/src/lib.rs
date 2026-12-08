@@ -23,6 +23,10 @@ pub const PROTOCOL: i64 = 1;
 pub const MAX_PLUGINS: usize = 16;
 /// Most windows one reply may hold.
 pub const MAX_WINDOWS: usize = 8;
+/// Longest reply, in bytes. Under the runner's 64 KiB output cap, so output it
+/// had to cut (keeping the tail) is always over this and refused, never read
+/// as a whole reply.
+pub const MAX_REPLY: usize = 32 * 1024;
 /// Longest a whole discovery may take, so a stalled filesystem can't hold up
 /// the start.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,8 +81,15 @@ impl Provider for ExternalProvider {
         self.env_vars
     }
     /// `<exe> fetch`, bounded like every probe child: in `/`, with a safe
-    /// PATH, stdin and stderr closed, its group killed by the deadline.
+    /// PATH, stdin and stderr closed, its group killed by the deadline. The
+    /// program is checked again first, as at discovery, and must still be
+    /// the same file path.
     fn fetch(&self) -> ProbeResult {
+        match trusted(&self.exe, Kind::Program) {
+            Ok(real) if real == self.exe => {}
+            Ok(_) => return Err(ProbeError::new(ErrorCode::Failed, "the plugin program has moved")),
+            Err(reason) => return Err(ProbeError::new(ErrorCode::Failed, reason)),
+        }
         let deadline = Instant::now() + self.timeout;
         let mut cmd = Command::new(&self.exe);
         cmd.arg("fetch").current_dir("/");
@@ -187,7 +198,9 @@ enum Kind {
 }
 
 /// `path` with its symlinks resolved, if what it names is of `kind`, owned
-/// by us or root, and not writable by group or others.
+/// by us or root, and not writable by group or others, and so is every folder
+/// above it (or sticky, like `/tmp`): otherwise another user could rename
+/// something in the path away and put their own file there.
 fn trusted(path: &Path, kind: Kind) -> Result<PathBuf, String> {
     let shown = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     let real = std::fs::canonicalize(path).map_err(|e| format!("{shown}: {e}"))?;
@@ -209,6 +222,16 @@ fn trusted(path: &Path, kind: Kind) -> Result<PathBuf, String> {
     }
     if kind == Kind::Program && meta.permissions().mode() & 0o111 == 0 {
         return Err(format!("{shown}: not executable"));
+    }
+    for dir in real.ancestors().skip(1) {
+        let meta = std::fs::metadata(dir).map_err(|e| format!("{shown}: {}: {e}", dir.display()))?;
+        if meta.uid() != me && meta.uid() != 0 {
+            return Err(format!("{shown}: {} is owned by another user", dir.display()));
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+            return Err(format!("{shown}: {} is writable by group or others", dir.display()));
+        }
     }
     Ok(real)
 }
@@ -332,6 +355,9 @@ fn text(json: &Value, key: &str, max: usize) -> Result<Option<String>, String> {
 /// a missing `fetched_at`.
 pub fn parse_reply(stdout: &[u8], now: i64) -> ProbeResult {
     let failed = |detail: String| Err(ProbeError::new(ErrorCode::Failed, detail));
+    if stdout.len() > MAX_REPLY {
+        return failed(format!("the reply is over {} KiB", MAX_REPLY / 1024));
+    }
     let Ok(text) = std::str::from_utf8(stdout) else { return failed("the reply is not UTF-8".into()) };
     let json: Value = match serde_json::from_str(text.trim()) {
         Ok(json @ Value::Object(_)) => json,
@@ -344,6 +370,11 @@ pub fn parse_reply(stdout: &[u8], now: i64) -> ProbeResult {
     match (&json["ok"], &json["error"]) {
         (Value::Object(_), Value::Null) => parse_ok(&json["ok"], now),
         (Value::Null, Value::Object(error)) => {
+            let detail = match error.get("detail") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(detail)) => detail,
+                Some(_) => return failed("the error's \"detail\" is not text".into()),
+            };
             let code = match error.get("code").and_then(Value::as_str) {
                 Some("not_signed_in") => ErrorCode::NotSignedIn,
                 Some("missing") => ErrorCode::Missing,
@@ -352,7 +383,7 @@ pub fn parse_reply(stdout: &[u8], now: i64) -> ProbeResult {
                 Some("no_data") => ErrorCode::NoData,
                 _ => ErrorCode::Failed,
             };
-            Err(ProbeError::new(code, error.get("detail").and_then(Value::as_str).unwrap_or("")))
+            Err(ProbeError::new(code, detail))
         }
         _ => failed("the reply needs exactly one of \"ok\" and \"error\"".into()),
     }
@@ -474,6 +505,27 @@ mod tests {
         }
         let e = error_of(reply(&json!({"protocol": 1, "error": {}})));
         assert_eq!((e.code, e.detail.as_str()), (ErrorCode::Failed, ""));
+        let e = error_of(reply(&json!({"protocol": 1, "error": {"code": "not_signed_in", "detail": null}})));
+        assert_eq!((e.code, e.detail.as_str()), (ErrorCode::NotSignedIn, ""));
+    }
+
+    #[test]
+    fn an_error_whose_detail_is_not_text_is_failed_whatever_its_code() {
+        for detail in [json!({"why": "x"}), json!(5), json!(["x"]), json!(true)] {
+            let e = error_of(reply(&json!({"protocol": 1, "error": {"code": "not_signed_in", "detail": detail}})));
+            assert_eq!(e.code, ErrorCode::Failed, "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_reply_over_the_size_limit_is_failed_even_if_it_ends_in_a_valid_one() {
+        const { assert!(MAX_REPLY < limits_plugin::test_support::OUTPUT_CAP) };
+        let good = format!("{REPLY}\n");
+        assert!(parse_reply(good.as_bytes(), NOW).is_ok());
+        let padded = format!("{}{good}", " ".repeat(MAX_REPLY - good.len()));
+        assert!(parse_reply(padded.as_bytes(), NOW).is_ok(), "exactly the limit is read");
+        let over = format!(" {padded}");
+        assert_eq!(error_of(parse_reply(over.as_bytes(), NOW)).code, ErrorCode::Failed);
     }
 
     #[test]
@@ -604,9 +656,13 @@ mod tests {
             (m.no_data_hint.as_deref(), m.env_vars),
             (Some("run acme login"), vec!["ACME_TOKEN".into(), "ACME_URL".into()])
         );
-        for (timeout, poll, want) in
-            [(0.0, 1.0, (0.1, 15.0)), (1e300, 1e300, (300.0, 86_400.0)), (-5.0, -5.0, (0.1, 15.0))]
-        {
+        for (timeout, poll, want) in [
+            (json!(0.0), json!(1.0), (0.1, 15.0)),
+            (json!(1e300), json!(1e300), (300.0, 86_400.0)),
+            (json!(-5.0), json!(-5.0), (0.1, 15.0)),
+            (json!("inf"), json!("infinity"), (300.0, 86_400.0)),
+            (json!("-inf"), json!("-inf"), (0.1, 15.0)),
+        ] {
             let m = Manifest::parse(&manifest(&json!({"timeout_secs": timeout, "poll_secs": poll}))).unwrap();
             assert_eq!((m.timeout_secs, m.poll_secs), want, "{timeout} {poll}");
         }
@@ -638,6 +694,8 @@ mod tests {
             json!({"exe": "."}),
             json!({"exe": "/bin/sh"}),
             json!({"timeout_secs": "soon"}),
+            json!({"timeout_secs": "NaN"}),
+            json!({"poll_secs": "nan"}),
             json!({"poll_secs": []}),
             json!({"stale_after_secs": -1}),
             json!({"stale_after_secs": 1.5}),
@@ -812,6 +870,52 @@ mod tests {
         assert_eq!(found.providers[0].exe, std::fs::canonicalize(&good).unwrap());
     }
 
+    #[test]
+    fn plugins_under_a_folder_others_can_write_are_skipped_unless_it_is_sticky() {
+        let scratch = Scratch::new("ext-ancestor");
+        let shared = scratch.path("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let root = shared.join("plugins");
+        std::fs::create_dir(&root).unwrap();
+        set_mode(&root, 0o755);
+        plugin(&root, "p", "p", "true", &json!({}));
+        set_mode(&shared, 0o777);
+        let found = discover_at(&root);
+        assert!(found.providers.is_empty());
+        assert!(found.skipped[0].1.contains("shared is writable by group or others"), "{:?}", found.skipped);
+        set_mode(&shared, 0o1777);
+        assert_eq!(ids(&discover_at(&root)), ["p"], "a sticky folder can't have its entries swapped");
+        set_mode(&shared, 0o755);
+        assert_eq!(ids(&discover_at(&root)), ["p"]);
+    }
+
+    #[test]
+    fn a_program_linked_into_a_folder_others_can_write_is_skipped() {
+        let scratch = Scratch::new("ext-link-ancestor");
+        let shared = scratch.path("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let tool = shared.join("tool");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh
+true
+",
+        )
+        .unwrap();
+        set_mode(&tool, 0o755);
+        set_mode(&shared, 0o777);
+        let root = scratch.path("plugins");
+        std::fs::create_dir(&root).unwrap();
+        set_mode(&root, 0o755);
+        let dir = plugin(&root, "p", "p", "true", &json!({}));
+        std::fs::remove_file(dir.join("fetch")).unwrap();
+        std::os::unix::fs::symlink(&tool, dir.join("fetch")).unwrap();
+        let found = discover_at(&root);
+        set_mode(&shared, 0o700);
+        assert!(found.providers.is_empty());
+        assert!(found.skipped[0].1.contains("shared is writable by group or others"), "{:?}", found.skipped);
+    }
+
     /// The only plugin in a fresh root, running `script`.
     fn one_plugin(scratch: &Scratch, script: &str, extra: &Value) -> &'static ExternalProvider {
         let root = scratch.path("plugins");
@@ -838,6 +942,42 @@ mod tests {
         let d = ok_of(fetch(provider).0);
         assert_eq!(windows(&d), [("5h".into(), 25.0, 1_800_000_000)]);
         assert_eq!(d.plan.as_deref(), Some("pro"));
+    }
+
+    #[test]
+    fn fetch_checks_the_program_again_and_refuses_it_once_it_fails() {
+        let scratch = Scratch::new("ext-recheck");
+        let provider = one_plugin(&scratch, &format!("echo '{REPLY}'"), &json!({}));
+        assert!(fetch(provider).0.is_ok());
+        set_mode(&provider.exe, 0o775);
+        let e = error_of(fetch(provider).0);
+        assert!(e.code == ErrorCode::Failed && e.detail.contains("writable by group or others"), "{e:?}");
+        set_mode(&provider.exe, 0o755);
+        set_mode(provider.exe.parent().unwrap(), 0o777);
+        assert_eq!(error_of(fetch(provider).0).code, ErrorCode::Failed, "a folder above it changed too");
+        set_mode(provider.exe.parent().unwrap(), 0o755);
+        // Moved: the path now leads elsewhere through a symlink.
+        let elsewhere = scratch.path("elsewhere");
+        std::fs::rename(&provider.exe, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &provider.exe).unwrap();
+        let e = error_of(fetch(provider).0);
+        assert!(e.detail.contains("moved"), "{e:?}");
+    }
+
+    #[test]
+    fn fetch_refuses_output_over_the_limit_that_ends_in_a_valid_reply() {
+        let scratch = Scratch::new("ext-oversized");
+        let provider = one_plugin(
+            &scratch,
+            &format!(
+                "head -c 100000 /dev/zero | tr '\\0' x
+echo
+echo '{REPLY}'"
+            ),
+            &json!({}),
+        );
+        let e = error_of(fetch(provider).0);
+        assert!(e.code == ErrorCode::Failed && e.detail.contains("over 32 KiB"), "{e:?}");
     }
 
     #[test]

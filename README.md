@@ -122,8 +122,8 @@ stopped at `DEVIN_LIMITS_TIMEOUT` instead of running on in the background.
 ### Plugins
 
 A plugin is a folder in `~/.config/limits-tui/plugins` (or `$LIMITS_TUI_PLUGIN_DIR`) holding a `plugin.json` and a
-program that prints the usage as JSON. limits-tui runs it only if it and its folder are yours and not writable by
-others; a plugin whose `id` is `claude`, `codex` or `devin` replaces that service's row. The protocol and a demo to
+program that prints the usage as JSON. limits-tui runs it only if it, its folder and every folder above them are yours (or root's) and not
+writable by others; a plugin whose `id` is `claude`, `codex` or `devin` replaces that service's row. The protocol and a demo to
 copy are in [docs/plugins.md](docs/plugins.md).
 
 ## Configuration

@@ -25,9 +25,10 @@ plugins/<folder>/plugin.json
 plugins/<folder>/<exe>
 ```
 
-limits-tui runs a plugin only if the plugin directory, the plugin's folder, `plugin.json` and the program (each
-with its symlinks resolved) are owned by you or root and not writable by group or others, and the program is
-executable. A plugin that fails a check, has an invalid `plugin.json` or shares its `id` with another plugin is
+limits-tui runs a plugin only if the plugin directory, the plugin's folder, `plugin.json` and the program, each
+with its symlinks resolved, and every folder above them up to `/`, are owned by you or root and not writable by
+group or others (a sticky folder like `/tmp` is fine), and the program is executable. The program is checked again
+before each fetch, and a fetch fails if it no longer passes or its path now leads to another file. A plugin that fails a check, has an invalid `plugin.json` or shares its `id` with another plugin is
 skipped; `limits-tui --once` names each one on stderr (`plugin <folder>: <reason>`). At most 16 plugins load.
 
 ## plugin.json
@@ -59,7 +60,7 @@ Text fields may not hold control characters. Other fields are ignored.
 
 limits-tui runs `<exe> fetch` in `/`, with stdin and stderr closed, the rest of its environment (`PATH` without
 relative entries), and its own process group. At `timeout_secs` the whole group is killed and the row shows
-"timeout". The program prints one JSON object on stdout, up to 64 KiB, and exits. Either data:
+"timeout". The program prints one JSON object on stdout, up to 32 KiB, and exits; anything longer is refused. Either data:
 
 ```json
 {"protocol":1,"ok":{"windows":[{"label":"5h","used_percent":42.5,"resets_at":1765000000}],
@@ -80,7 +81,7 @@ or an error:
 ```
 
 `code` is one of `not_signed_in`, `missing`, `no_quota`, `timeout`, `no_data`, `failed`; any other code
-counts as `failed`. `detail` shows in `--once`.
+counts as `failed`. `detail` is optional text and shows in `--once`.
 
 A reply that isn't valid by these rules shows as "unavailable", and `ok` without windows as "no quota". A missing or
 `null` optional field is not an error.
