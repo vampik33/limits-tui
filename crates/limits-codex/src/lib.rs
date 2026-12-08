@@ -120,9 +120,11 @@ fn lookup_until(
     std::thread::Builder::new()
         .name("find_codex".into())
         .spawn(move || {
-            let _running = running;
+            let running = running;
             // The probe gave up before this thread ran: start no stat nobody waits for.
             let result = if Instant::now() >= deadline { Err(timed_out()) } else { lookup() };
+            // Free the slot before answering: a caller with its answer may start the next lookup at once.
+            drop(running);
             let _ = tx.send(result);
         })
         .map_err(|e| ProbeError::new(ErrorCode::Failed, format!("codex lookup failed: {e}")))?;
@@ -879,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_lookup_times_out_by_its_deadline_and_holds_off_the_next() {
+    fn a_stalled_lookup_times_out_by_its_deadline() {
         static BUSY: AtomicBool = AtomicBool::new(false);
         // The lookup blocks until `release` is dropped, as a stat on a hung mount blocks.
         let (release, stalled) = std::sync::mpsc::channel::<()>();
@@ -894,6 +896,23 @@ mod tests {
         });
         assert_eq!(result.err().expect("a stalled lookup finds nothing").code, ErrorCode::Timeout);
         assert!(elapsed >= budget && elapsed < budget + Duration::from_millis(500), "took {elapsed:?}");
+        drop(release);
+        assert!(wait_until(100, || !BUSY.load(Ordering::Acquire)), "the stalled lookup never let go");
+    }
+
+    #[test]
+    fn a_stuck_lookup_holds_off_the_next_until_it_ends() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            lookup_until(&BUSY, Instant::now() + Duration::from_secs(60), move || {
+                let _ = entered_tx.send(());
+                let _ = stalled.recv();
+                codex_at("/bin/true")
+            })
+        });
+        entered.recv_timeout(Duration::from_secs(5)).expect("the first lookup never started");
 
         // While it is stuck, the next lookup fails at once and runs nothing.
         let ran = std::sync::Arc::new(AtomicBool::new(false));
@@ -910,9 +929,10 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
         assert!(!ran.load(Ordering::SeqCst), "a refused lookup ran");
 
-        // Once the stuck one ends, lookups run again.
+        // Once it answers, the slot is already free: the next lookup runs at once.
         drop(release);
-        assert!(wait_until(100, || !BUSY.load(Ordering::Acquire)), "the stalled lookup never let go");
+        assert_eq!(first.join().unwrap().unwrap().path, std::path::Path::new("/bin/true"));
+        assert!(!BUSY.load(Ordering::Acquire), "the slot outlived the answer");
         let found = lookup_until(&BUSY, Instant::now() + Duration::from_secs(60), || codex_at("/bin/sh"));
         assert_eq!(found.unwrap().path, std::path::Path::new("/bin/sh"));
     }
@@ -939,7 +959,7 @@ mod tests {
         let result = promptly(|| lookup_until(&BUSY, Instant::now() + Duration::from_secs(60), || panic!("lookup")));
         let e = result.err().expect("a panicked lookup finds nothing");
         assert_eq!((e.code, e.detail.as_str()), (ErrorCode::Failed, "codex lookup failed"));
-        assert!(wait_until(100, || !BUSY.load(Ordering::Acquire)), "the panicked lookup never let go");
+        assert!(!BUSY.load(Ordering::Acquire), "the slot outlived the answer");
         assert!(lookup_until(&BUSY, Instant::now() + Duration::from_secs(60), || codex_at("/bin/sh")).is_ok());
     }
 
