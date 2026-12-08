@@ -211,7 +211,7 @@ mod tests {
         fn cached(resets_in: i64, fetched_ago: i64) -> FetchOk {
             let now = unix_now();
             FetchOk {
-                windows: vec![UsageWindow { label: "5h", used_percent: 42.0, resets_at: now + resets_in }],
+                windows: vec![UsageWindow { label: "5h".into(), used_percent: 42.0, resets_at: now + resets_in }],
                 plan: None,
                 overage_micros: None,
                 fetched_at: now - fetched_ago,
@@ -281,7 +281,11 @@ mod tests {
         #[test]
         fn error_label_is_visible_on_a_narrow_terminal() {
             let mut last = cached(3 * 3600, 600);
-            last.windows.push(UsageWindow { label: "wk", used_percent: 63.0, resets_at: unix_now() + 4 * 86400 });
+            last.windows.push(UsageWindow {
+                label: "wk".into(),
+                used_percent: 63.0,
+                resets_at: unix_now() + 4 * 86400,
+            });
             last.plan = Some("plus".into());
             let mut codex = SourceState::new(DEFAULT_POLL);
             codex.last = Some(last);

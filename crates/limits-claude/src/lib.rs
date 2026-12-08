@@ -451,11 +451,15 @@ mod tests {
             (WINDOW, vec!["5h", "7d"]),
         ] {
             let capture = format!(r#"{{"five_hour":{five_hour},"seven_day":{WINDOW},"captured_at":null}}"#);
-            let labels: Vec<_> = fetch_text(&capture).unwrap().windows.iter().map(|w| w.label).collect();
+            let labels: Vec<_> = fetch_text(&capture).unwrap().windows.iter().map(|w| w.label.clone()).collect();
             assert_eq!(labels, windows, "{capture}");
         }
-        let labels: Vec<_> =
-            fetch_text(&format!(r#"{{"seven_day":{WINDOW}}}"#)).unwrap().windows.iter().map(|w| w.label).collect();
+        let labels: Vec<_> = fetch_text(&format!(r#"{{"seven_day":{WINDOW}}}"#))
+            .unwrap()
+            .windows
+            .iter()
+            .map(|w| w.label.clone())
+            .collect();
         assert_eq!(labels, ["7d"]);
     }
 

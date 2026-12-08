@@ -6,6 +6,7 @@ pub mod child;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// Upper bound for the *_LIMITS_TIMEOUT env vars. It keeps every deadline
@@ -25,8 +26,9 @@ pub const FALLBACK_PATH: &str = "/bin:/usr/bin";
 
 /// One quota/rate-limit window as the UI needs it, normalized across sources.
 pub struct UsageWindow {
-    /// Short label for the window: "5h", "day", "wk".
-    pub label: &'static str,
+    /// Short label for the window: "5h", "day", "wk". Owned when it comes
+    /// from data rather than the provider's code.
+    pub label: Cow<'static, str>,
     pub used_percent: f64,
     /// Unix seconds.
     pub resets_at: i64,
@@ -35,9 +37,13 @@ pub struct UsageWindow {
 impl UsageWindow {
     /// `None` when `used_percent` isn't finite. Otherwise it is clamped to
     /// 0..=100, so the meter, the TUI label and `--once` show the same number.
-    pub fn new(label: &'static str, used_percent: f64, resets_at: i64) -> Option<Self> {
+    pub fn new(label: impl Into<Cow<'static, str>>, used_percent: f64, resets_at: i64) -> Option<Self> {
         // `+ 0.0` turns -0.0 into 0.0, which `--once` would print as "-0".
-        used_percent.is_finite().then(|| Self { label, used_percent: used_percent.clamp(0.0, 100.0) + 0.0, resets_at })
+        used_percent.is_finite().then(|| Self {
+            label: label.into(),
+            used_percent: used_percent.clamp(0.0, 100.0) + 0.0,
+            resets_at,
+        })
     }
 }
 
@@ -507,11 +513,18 @@ mod tests {
         for pct in [0.0, 5e-324, 0.4, 12.5, 42.0, 99.5, 100.0] {
             let w = UsageWindow::new("wk", pct, 1_800_000_000).unwrap();
             assert_eq!(
-                (w.label, w.used_percent.to_bits(), w.resets_at),
+                (&*w.label, w.used_percent.to_bits(), w.resets_at),
                 ("wk", pct.to_bits(), 1_800_000_000),
                 "{pct:e}"
             );
         }
+    }
+
+    #[test]
+    fn usage_window_keeps_an_owned_label() {
+        let w = UsageWindow::new(String::from("30d"), 10.0, 0).unwrap();
+        assert!(matches!(w.label, Cow::Owned(_)));
+        assert_eq!(w.label, "30d");
     }
 
     /// xorshift64*: fixed seed, so a failing value is reproducible.
