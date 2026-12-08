@@ -3,6 +3,20 @@
 
 use std::time::Duration;
 
+/// Longest a kill waits for the child before leaving its reap to a reaper
+/// thread (`Children::reap_killed`).
+pub const REAP_WAIT: Duration = crate::child::REAP_WAIT;
+/// Most bytes of a bounded child's output kept.
+pub const OUTPUT_CAP: usize = crate::child::OUTPUT_CAP;
+
+/// A registry of children of its own, leaked: what it spawns is not killed on
+/// quit, and a program it counts as stuck is refused only by it, so a test
+/// that leaves its child to a reaper thread doesn't refuse that program to
+/// other tests.
+pub fn isolated_children() -> &'static crate::child::Children {
+    Box::leak(Box::new(crate::child::Children::new()))
+}
+
 /// A child forked by one test thread inherits another thread's script while it
 /// is still open for writing, and exec'ing that script then fails with
 /// ETXTBSY. Script writes hold this exclusively, forks hold it shared, so no

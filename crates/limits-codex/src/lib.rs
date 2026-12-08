@@ -7,10 +7,10 @@
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use limits_plugin::child::{BoundedRun, CHILDREN, Pipe, has_exited, run_bounded_timed};
+use limits_plugin::child::{BoundedRun, CHILDREN, Pipe, RegisteredChild, run_bounded_timed};
 use limits_plugin::{
     Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, absolute_dirs, inherit_safe_path,
     json_f64, json_int, safe_path, timeout_from_env, unix_now,
@@ -266,31 +266,27 @@ fn response_result(msg: &serde_json::Value) -> Result<serde_json::Value, ProbeEr
 /// past `deadline` for the child to exit, then SIGKILL for what is left of the
 /// group, so nothing it started outlives the probe. At or past `deadline` the
 /// SIGKILL follows at once. Then reaps the child, with its status, unless it
-/// doesn't exit within REAP_WAIT (`Children::reap_killed`): a reaper thread
+/// doesn't exit within REAP_WAIT (`RegisteredChild::kill`): a reaper thread
 /// reaps it then, so this returns by `deadline` plus that wait.
-fn kill_tree(mut child: Child, deadline: Instant) -> Option<ExitStatus> {
-    drop(child.stdin.take());
+fn kill_tree(mut child: RegisteredChild, deadline: Instant) -> Option<ExitStatus> {
+    drop(child.take_stdin());
     let pgid = child.id() as libc::pid_t;
     // SAFETY: killpg only sends a signal. The group id is the pid of our child,
-    // which leads the group created by process_group(0); the child is not
-    // reaped yet, so the id cannot have been reused.
+    // which leads the group Children::spawn created; the handle holds it
+    // unreaped until `kill` below, so the id cannot have been reused.
     unsafe {
         libc::killpg(pgid, libc::SIGTERM);
     }
     let grace_end = (Instant::now() + TERM_GRACE).min(deadline);
     // has_exited doesn't reap, so the group id stays ours for the SIGKILL.
-    while !has_exited(&child).unwrap_or(true) {
+    while !child.has_exited().unwrap_or(true) {
         let left = grace_end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
         std::thread::sleep(left.min(Duration::from_millis(50)));
     }
-    // SAFETY: as above; still not reaped.
-    unsafe {
-        libc::killpg(pgid, libc::SIGKILL);
-    }
-    CHILDREN.reap_killed(child)
+    child.kill()
 }
 
 /// Newline-delimited JSON-RPC with the app server over its stdio. Its stdout
@@ -304,9 +300,9 @@ struct Rpc {
 }
 
 impl Rpc {
-    fn spawn(child: &mut Child, deadline: Instant) -> Result<Self, ProbeError> {
-        let stdin = child.stdin.take().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdout"))?;
+    fn spawn(child: &mut RegisteredChild, deadline: Instant) -> Result<Self, ProbeError> {
+        let stdin = child.take_stdin().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdin"))?;
+        let stdout = child.take_stdout().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdout"))?;
         let stdout = Pipe::new(stdout);
         if stdout.closed() {
             return Err(ProbeError::new(ErrorCode::Failed, "cannot read codex app-server output without blocking"));
@@ -326,7 +322,7 @@ impl Rpc {
     /// RPC_EXIT_GRACE and once more when that ends (a process it started may
     /// hold stdout open for longer), and with no response by then this fails.
     /// `child` is never reaped here, so kill_tree can still signal its group.
-    fn wait_for(&mut self, child: &Child, request_id: i64) -> Result<serde_json::Value, ProbeError> {
+    fn wait_for(&mut self, child: &RegisteredChild, request_id: i64) -> Result<serde_json::Value, ProbeError> {
         // When reading stops once the server has exited; None while it runs.
         let mut exit_grace_end = None;
         // Whether the grace has ended: what the server left has been read.
@@ -360,7 +356,7 @@ impl Rpc {
             }
             // Failing to check on the server counts as not exited: the
             // deadline still bounds the wait.
-            if exit_grace_end.is_none() && has_exited(child).unwrap_or(false) {
+            if exit_grace_end.is_none() && child.has_exited().unwrap_or(false) {
                 exit_grace_end = Some((Instant::now() + RPC_EXIT_GRACE).min(self.deadline));
             }
             let pending = &mut self.pending;
@@ -489,8 +485,8 @@ fn read_rate_limits(codex: &CodexBin, deadline: Instant) -> ProbeResult {
 mod tests {
     use super::*;
 
-    use limits_plugin::child::{REAP_WAIT, hold_next_reap, run_bounded};
-    use limits_plugin::test_support::{SCRIPTS, wait_until};
+    use limits_plugin::child::{hold_next_reap, run_bounded};
+    use limits_plugin::test_support::{OUTPUT_CAP, REAP_WAIT, SCRIPTS, isolated_children, wait_until};
     use limits_plugin::test_support::{is_our_zombie, observe_exit, promptly, unreaped_exit_status};
 
     /// Per-test temp dir, removed on drop.
@@ -641,7 +637,7 @@ mod tests {
         let (out, elapsed) = lookup(&shell, Duration::from_secs(5));
         let out = out.unwrap();
         assert!(!out.is_empty());
-        assert!(out.len() <= limits_plugin::child::OUTPUT_CAP, "read {} bytes", out.len());
+        assert!(out.len() <= OUTPUT_CAP, "read {} bytes", out.len());
         // The path printed after the startup noise survives the cap.
         assert!(
             out.ends_with(b"\n/bin/sh\n"),
@@ -1032,7 +1028,7 @@ mod tests {
     /// must be that one. A child that exited well inside REAP_WAIT before
     /// kill_tree returned (as the observer saw it: seen late, it only counts
     /// as later) must have been reaped by kill_tree itself.
-    fn kill_tree_status(child: Child, deadline: Instant) -> ExitStatus {
+    fn kill_tree_status(child: RegisteredChild, deadline: Instant) -> ExitStatus {
         let (returned, observed, exited_at, returned_at) = kill_tree_and_status(child, deadline);
         if returned.is_none() {
             let early = returned_at.saturating_duration_since(exited_at);
@@ -1047,10 +1043,13 @@ mod tests {
     /// `kill_tree_status` without the check that a child exiting in time was
     /// reaped by kill_tree, with what kill_tree returned, when the observer
     /// saw the child exit and when kill_tree returned.
-    fn kill_tree_and_status(child: Child, deadline: Instant) -> (Option<ExitStatus>, ExitStatus, Instant, Instant) {
+    fn kill_tree_and_status(
+        child: RegisteredChild,
+        deadline: Instant,
+    ) -> (Option<ExitStatus>, ExitStatus, Instant, Instant) {
         let pid = child.id() as libc::pid_t;
         assert!(pid > 1, "bad pid {pid}");
-        let exit = observe_exit(move || Some(pid), CHILDREN.hold_reap(pid as u32));
+        let exit = observe_exit(move || Some(pid), child.hold_reap());
         let start = Instant::now();
         let returned = kill_tree(child, deadline);
         let returned_at = Instant::now();
@@ -1068,14 +1067,12 @@ mod tests {
         (returned, observed, exited_at, returned_at)
     }
 
-    fn spawn_group(script: &str) -> Child {
+    /// `script` run by /bin/sh in a registry of its own: a child a test leaves
+    /// to a reaper thread doesn't refuse /bin/sh to other tests.
+    fn spawn_group(script: &str) -> RegisteredChild {
         let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-        Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .process_group(0)
-            .spawn()
+        isolated_children()
+            .spawn(Command::new("/bin/sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::null()))
             .unwrap()
     }
 
@@ -1109,7 +1106,7 @@ mod tests {
     #[test]
     fn kill_tree_on_an_exited_child_returns_promptly() {
         let child = spawn_group("exit 0");
-        assert!(wait_until(40, || has_exited(&child).unwrap_or(false)));
+        assert!(wait_until(40, || child.has_exited().unwrap_or(false)));
         let start = Instant::now();
         kill_tree(child, start + Duration::from_secs(10));
         assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
@@ -1117,7 +1114,7 @@ mod tests {
 
     /// A child whose shell ignores SIGTERM, as `spawn_group` started it, once
     /// its trap is in place.
-    fn spawn_sigterm_ignoring_group(scratch: &Scratch) -> Child {
+    fn spawn_sigterm_ignoring_group(scratch: &Scratch) -> RegisteredChild {
         let ready = scratch.path("ready");
         let child = spawn_group(&format!("trap '' TERM\ntouch {}\nsleep 30", ready.display()));
         assert!(wait_until(40, || ready.exists()), "the shell never installed its trap");
@@ -1223,8 +1220,11 @@ mod tests {
     #[test]
     fn unreaped_exit_status_reads_how_a_child_ended_without_reaping_it() {
         use std::os::unix::process::ExitStatusExt;
-        let mut killed = spawn_group("exec sleep 30");
-        let mut exited = spawn_group("exit 3");
+        let spawn = |script| {
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            Command::new("/bin/sh").args(["-c", script]).current_dir("/").stdout(Stdio::null()).spawn().unwrap()
+        };
+        let (mut killed, mut exited) = (spawn("exec sleep 30"), spawn("exit 3"));
         let (killed_pid, exited_pid) = (killed.id() as libc::pid_t, exited.id() as libc::pid_t);
         assert!(killed_pid > 1 && exited_pid > 1, "bad pids {killed_pid}, {exited_pid}");
         let running = unreaped_exit_status(killed_pid);
@@ -1267,7 +1267,7 @@ mod tests {
         let pid = child.id();
         // Kept past kill_tree, unlike kill_tree_and_status's own hold, so the
         // reap is left to a reaper thread.
-        let release = CHILDREN.hold_reap(pid);
+        let release = child.hold_reap();
         // On another thread: a reap that blocks fails the test instead of
         // hanging it, and the release, dropped as the test unwinds, frees it.
         let (returned, status, _, _) = promptly(move || kill_tree_and_status(child, Instant::now()));
@@ -1428,13 +1428,16 @@ mod tests {
         let codex = scratch.script("codex", &format!("#!/bin/sh\n{body}\n"));
         let mut child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            app_server_command(&CodexBin { path: codex, child_path: None }, std::env::var_os("PATH").as_deref())
-                .spawn()
+            CHILDREN
+                .spawn(&mut app_server_command(
+                    &CodexBin { path: codex, child_path: None },
+                    std::env::var_os("PATH").as_deref(),
+                ))
                 .unwrap()
         };
         let mut rpc = Rpc::spawn(&mut child, Instant::now() + Duration::from_secs(5)).unwrap();
         rpc.send(&serde_json::json!({"method": "initialize", "id": 0})).unwrap();
-        let exited = wait_until(40, || has_exited(&child).unwrap_or(false));
+        let exited = wait_until(40, || child.has_exited().unwrap_or(false));
         rpc.pending = pending.to_vec();
         rpc.deadline = Instant::now();
         let result = if exited { Some(rpc.wait_for(&child, 0)) } else { None };
