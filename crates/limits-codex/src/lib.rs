@@ -10,8 +10,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use super::child::{BoundedRun, CHILDREN, Pipe, has_exited, run_bounded_timed};
-use super::{
+use limits_plugin::child::{BoundedRun, CHILDREN, Pipe, has_exited, run_bounded_timed};
+use limits_plugin::{
     Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, absolute_dirs, inherit_safe_path,
     json_f64, json_int, safe_path, timeout_from_env, unix_now,
 };
@@ -308,7 +308,7 @@ impl Rpc {
         let stdin = child.stdin.take().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| ProbeError::new(ErrorCode::Failed, "no stdout"))?;
         let stdout = Pipe::new(stdout);
-        if stdout.closed {
+        if stdout.closed() {
             return Err(ProbeError::new(ErrorCode::Failed, "cannot read codex app-server output without blocking"));
         }
         Ok(Self { stdin, stdout, pending: Vec::new(), deadline })
@@ -350,7 +350,7 @@ impl Rpc {
             if self.pending.len() > RPC_LINE_CAP {
                 return Err(ProbeError::new(ErrorCode::Failed, "codex app-server sent an over-long line"));
             }
-            if self.stdout.closed || ended {
+            if self.stdout.closed() || ended {
                 if self.pending.is_empty() {
                     return Err(ProbeError::new(ErrorCode::Failed, "codex app-server exited"));
                 }
@@ -489,9 +489,9 @@ fn read_rate_limits(codex: &CodexBin, deadline: Instant) -> ProbeResult {
 mod tests {
     use super::*;
 
-    use crate::probe::child::{REAP_WAIT, hold_next_reap, run_bounded};
-    use crate::probe::tests::{is_our_zombie, observe_exit, promptly, unreaped_exit_status};
-    use crate::probe::{SCRIPTS, wait_until};
+    use limits_plugin::child::{REAP_WAIT, hold_next_reap, run_bounded};
+    use limits_plugin::test_support::{SCRIPTS, wait_until};
+    use limits_plugin::test_support::{is_our_zombie, observe_exit, promptly, unreaped_exit_status};
 
     /// Per-test temp dir, removed on drop.
     struct Scratch(std::path::PathBuf);
@@ -641,7 +641,7 @@ mod tests {
         let (out, elapsed) = lookup(&shell, Duration::from_secs(5));
         let out = out.unwrap();
         assert!(!out.is_empty());
-        assert!(out.len() <= super::super::child::OUTPUT_CAP, "read {} bytes", out.len());
+        assert!(out.len() <= limits_plugin::child::OUTPUT_CAP, "read {} bytes", out.len());
         // The path printed after the startup noise survives the cap.
         assert!(
             out.ends_with(b"\n/bin/sh\n"),
@@ -965,7 +965,7 @@ mod tests {
         let shell = CodexBin { path: "/n/bin/codex".into(), child_path: Some(":/n/bin:tmp/bin:.:/usr/bin".into()) };
         assert_eq!(path_env(&shell, "/usr/bin"), Some(Some("/n/bin:/usr/bin".into())));
         let relative = CodexBin { path: "/n/bin/codex".into(), child_path: Some("tmp/bin:".into()) };
-        assert_eq!(path_env(&relative, "/usr/bin"), Some(Some(crate::probe::FALLBACK_PATH.into())));
+        assert_eq!(path_env(&relative, "/usr/bin"), Some(Some(limits_plugin::FALLBACK_PATH.into())));
     }
 
     /// `path` (absolute) spelled relative to `/`, where the children run.
@@ -2000,7 +2000,7 @@ mod tests {
 
     #[test]
     fn normalize_judges_reset_time_by_its_exact_decimal() {
-        for (token, int) in crate::probe::tests::EDGE_INT_TOKENS {
+        for (token, int) in limits_plugin::test_support::EDGE_INT_TOKENS {
             let result = raw_window_reply("resetsAt", token);
             match int {
                 Some(reset) => {
@@ -2023,7 +2023,7 @@ mod tests {
             assert_eq!(d.windows[0].label, label, "{token}");
         }
         let near = ["300.00000000000001", "299.99999999999999", "10080.000000000000001"];
-        for token in near.into_iter().chain(crate::probe::tests::EDGE_INT_TOKENS.map(|(token, _)| token)) {
+        for token in near.into_iter().chain(limits_plugin::test_support::EDGE_INT_TOKENS.map(|(token, _)| token)) {
             let err = raw_window_reply("windowDurationMins", token).err().expect("should fail");
             assert_eq!(err.code, ErrorCode::Failed, "{token}");
             assert!(err.detail.contains("unrecognized format"), "{token}: {}", err.detail);

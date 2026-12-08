@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Verify a limits-tui change before committing it - rustfmt, clippy and the tests, then the real binary (--once, and the TUI driven in a private tmux server with its screens captured). Use before every commit that touches src/, Cargo.toml or Cargo.lock.
+description: Verify a limits-tui change before committing it - rustfmt, clippy, the tests and the feature builds, then the real binary (--once, and the TUI driven in a private tmux server with its screens captured). Use before every commit that touches src/, crates/, a Cargo.toml or Cargo.lock.
 ---
 
 # Verify limits-tui
@@ -9,18 +9,19 @@ From the repo root:
 
 ```bash
 .claude/skills/verify/verify.sh          # all: quick, then run
-.claude/skills/verify/verify.sh quick    # cargo fmt --check, clippy -D warnings, cargo test
+.claude/skills/verify/verify.sh quick    # cargo fmt --check, clippy -D warnings, cargo test (workspace), feature builds and their tests
 .claude/skills/verify/verify.sh run      # build, --once, the TUI in tmux, quit-kills
 ```
 
 ## Which tier
 
 - `src/main.rs`, `src/ui.rs`, anything the TUI draws or how it starts and quits: **all**. Only `run` catches a TUI that panics or never draws; `cargo test` doesn't drive the event loop.
-- `src/probe/**`: **all**. `--once` runs every probe for real.
+- `crates/**`: **all**. `--once` runs every probe for real.
 - Tests only: **quick**. Docs only: nothing.
 
 ## Reading the result
 
+- `features`: clippy (tests included) and `cargo test` on the binary built with no provider feature and with each one alone, and clippy on `limits-plugin` without `test-support`; the log names the build that failed.
 - One `PASS`/`FAIL` line per step. The first `FAIL` stops the run and prints the last 40 lines of that step's log. Exit 0 only when every step passed: read the whole output and the exit code, never through a pipe.
 - `WARN once: <source>: error ...`: that source answered with an error (logged out, offline, rate-limited). That is account state, not the change: say so in the report, don't count it as that source working.
 - `quit-kills`: the TUI runs again with a fake codex (`CODEX_BIN`) that never answers and keeps a background job in its process group; after `q` both must be gone (dead or zombie) within 3 s. On failure it names the surviving pids and kills the fake's group.

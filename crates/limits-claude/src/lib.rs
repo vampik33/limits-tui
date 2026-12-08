@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{
+use limits_plugin::{
     Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, json_f64, read_small_file_until,
     unix_now,
 };
@@ -125,8 +125,8 @@ fn fetch_from(path: &std::path::Path, now: i64) -> ProbeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::MAX_FILE_BYTES;
-    use crate::probe::tests::{Scratch, promptly};
+    use limits_plugin::MAX_FILE_BYTES;
+    use limits_plugin::test_support::{Scratch, promptly};
 
     /// The percent of a window read with this `used_percentage`, as bits so
     /// -0.0 and 0.0 differ.
@@ -490,7 +490,7 @@ mod tests {
         let path = scratch.path("rate_limits.json");
         std::fs::write(&path, CAPTURE).unwrap();
         // A helper still stuck reading this path, as on a stalled filesystem.
-        let held = crate::probe::ReadClaim::new(&path).unwrap();
+        let held = limits_plugin::test_support::claim_read(&path).unwrap();
         let err = promptly({
             let path = path.clone();
             move || fetch_from(&path, unix_now()).err().expect("a stuck read is an error")

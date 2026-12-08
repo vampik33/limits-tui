@@ -14,8 +14,8 @@ use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
-use super::child::run_bounded;
-use super::{
+use limits_plugin::child::run_bounded;
+use limits_plugin::{
     Brand, ErrorCode, FetchOk, HiddenMode, ProbeError, ProbeResult, Provider, UsageWindow, inherit_safe_path, json_int,
     read_small_file_until, timeout_from_env, unix_now,
 };
@@ -407,9 +407,9 @@ fn normalize(payload: &serde_json::Value, key: &str) -> ProbeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::MAX_FILE_BYTES;
-    use crate::probe::tests::{EDGE_INT_TOKENS, Scratch, live_with, promptly, sleep_token};
-    use crate::probe::{SCRIPTS, wait_until};
+    use limits_plugin::MAX_FILE_BYTES;
+    use limits_plugin::test_support::{EDGE_INT_TOKENS, Scratch, live_with, promptly, sleep_token};
+    use limits_plugin::test_support::{SCRIPTS, wait_until};
     use ureq::config::IpFamily;
 
     // --- the lookup child and its resolver ---
@@ -533,9 +533,9 @@ mod tests {
         let answer_if = |path: &str| format!("[ \"$PATH\" = {path} ] && echo 192.0.2.1:443");
         let cases = [
             (Some(".::tmp/bin:/usr/bin:/bin:"), "/usr/bin:/bin"),
-            (Some("tmp/bin:."), crate::probe::FALLBACK_PATH),
-            (Some(""), crate::probe::FALLBACK_PATH),
-            (None, crate::probe::FALLBACK_PATH),
+            (Some("tmp/bin:."), limits_plugin::FALLBACK_PATH),
+            (Some(""), limits_plugin::FALLBACK_PATH),
+            (None, limits_plugin::FALLBACK_PATH),
         ];
         for (ours, want) in cases {
             let resolver = ChildResolver {
@@ -619,7 +619,7 @@ mod tests {
         let mut helper = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
             Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "probe::devin::tests::lookup_child_parent_helper", "--test-threads=1"])
+                .args(["--exact", "tests::lookup_child_parent_helper", "--test-threads=1"])
                 .env(PARENT_HELPER_ENV, &token)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -653,7 +653,7 @@ mod tests {
     /// child is reaped, the lookup starts it again.
     #[test]
     fn lookup_is_not_started_again_while_an_earlier_one_is_stuck() {
-        use crate::probe::child::{CHILDREN, REAP_WAIT, hold_next_reap};
+        use limits_plugin::child::{CHILDREN, REAP_WAIT, hold_next_reap};
         let scratch = Scratch::new("resolveagain");
         // A program of its own: while it is stuck, CHILDREN refuses it, here
         // to no other test.
@@ -857,7 +857,7 @@ mod tests {
         let path = scratch.path("credentials.toml");
         std::fs::write(&path, CREDENTIALS).unwrap();
         // A helper still stuck reading this path, as on a stalled filesystem.
-        let held = crate::probe::ReadClaim::new(&path).unwrap();
+        let held = limits_plugin::test_support::claim_read(&path).unwrap();
         let err = promptly({
             let path = path.clone();
             move || read_credentials(&path, far()).err()

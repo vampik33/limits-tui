@@ -1,0 +1,17 @@
+[package]
+name = "limits-devin"
+description = "limits-tui provider: Devin quota usage from the Devin API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs.workspace = true
+libc.workspace = true
+limits-plugin.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+limits-plugin = { workspace = true, features = ["test-support"] }

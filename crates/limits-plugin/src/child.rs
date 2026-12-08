@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 /// Most bytes of a bounded child's output kept: the last ones, where the
 /// answer follows anything printed before it (a login config's own output).
-pub(super) const OUTPUT_CAP: usize = 64 * 1024;
+pub const OUTPUT_CAP: usize = 64 * 1024;
 /// How long a bounded child's stdout may stay open after the child exits
 /// before the background jobs it left holding it are killed.
 const EXIT_GRACE: Duration = Duration::from_millis(100);
@@ -33,15 +33,15 @@ const SPAWN_WAIT: Duration = Duration::from_millis(500);
 /// ignores signals (a hung NFS or FUSE mount, a stuck device), which can last
 /// indefinitely, so waiting longer would only hold the probe's result past its
 /// deadline. Too short only starts a reaper thread that isn't needed.
-pub(super) const REAP_WAIT: Duration = Duration::from_millis(250);
+pub const REAP_WAIT: Duration = Duration::from_millis(250);
 /// How often a reaper thread checks whether the group of the exited leader it
 /// waits on has emptied: a stuck member gives no signal when it ends.
 const GROUP_POLL: Duration = Duration::from_millis(200);
 
 /// The process groups of every live child the probes started.
-pub(super) static CHILDREN: Children = Children::new();
+pub static CHILDREN: Children = Children::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Test hook: the hold for the next child this thread spawns, and where
     /// to send its pid (`hold_next_reap`).
@@ -53,14 +53,20 @@ thread_local! {
 /// outlasts a deadline and no reader thread is left for a holder of the write
 /// end (a descendant outside the child's process group) to pin. Dropping it
 /// closes the read end; such a holder's later writes get EPIPE.
-pub(super) struct Pipe {
+pub struct Pipe {
     stdout: ChildStdout,
     /// EOF or a read error; a closed pipe is no longer polled.
-    pub(super) closed: bool,
+    closed: bool,
 }
 
 impl Pipe {
-    pub(super) fn new(stdout: ChildStdout) -> Self {
+    /// Whether the pipe is closed: EOF, a read error, or no O_NONBLOCK (then
+    /// it was never read).
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn new(stdout: ChildStdout) -> Self {
         let fd = stdout.as_raw_fd();
         // SAFETY: `fd` is the open read end owned by `stdout`; F_GETFL/F_SETFL
         // only change its file status flags.
@@ -76,7 +82,7 @@ impl Pipe {
     /// Wait up to 25 ms, never past `deadline`, for output and pass what was
     /// read to `sink`, chunk by chunk. Returns false once `deadline` has
     /// passed.
-    pub(super) fn step(&mut self, deadline: Instant, sink: impl FnMut(&[u8])) -> bool {
+    pub fn step(&mut self, deadline: Instant, sink: impl FnMut(&[u8])) -> bool {
         let step = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
         if step.is_zero() {
             return false;
@@ -98,7 +104,7 @@ impl Pipe {
     }
 
     /// Read what the pipe has for now, up to PIPE_READ_BURST bytes.
-    pub(super) fn drain(&mut self, mut sink: impl FnMut(&[u8])) {
+    pub fn drain(&mut self, mut sink: impl FnMut(&[u8])) {
         let mut chunk = [0u8; 4096];
         let mut read = 0;
         loop {
@@ -166,17 +172,17 @@ impl BoundedOutput {
 /// couldn't empty waits in a reaper thread, no child of its program is spawned
 /// (`spawn`), so retries against a cause that persists (a hung mount) don't
 /// add one stuck child each.
-pub(super) struct Children {
+pub struct Children {
     groups: Mutex<Groups>,
     /// Signalled at the end of each spawn, for `kill_all` to stop waiting.
     spawn_done: Condvar,
     /// Test hook: reaps held back, by pid, as if SIGKILL couldn't end the
     /// child, until the paired Sender (`hold_reap`) is dropped.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     held: Mutex<Vec<(libc::pid_t, std::sync::mpsc::Receiver<()>)>>,
     /// Test hook: groups that look as if a member SIGKILL couldn't end were
     /// still in them, until the paired Sender (`hold_group`) is dropped.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     held_groups: Mutex<Vec<(libc::pid_t, std::sync::mpsc::Receiver<()>)>>,
 }
 
@@ -217,9 +223,9 @@ impl Children {
         Self {
             groups: Mutex::new(Groups { live: Vec::new(), leaders: Vec::new(), closed: false, spawning: 0 }),
             spawn_done: Condvar::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             held: Mutex::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             held_groups: Mutex::new(Vec::new()),
         }
     }
@@ -235,7 +241,7 @@ impl Children {
     /// spawning while an earlier child of the same program is stuck
     /// (`is_stuck`), with ErrorKind::ResourceBusy: whatever kept SIGKILL from
     /// ending it would most likely catch this one too.
-    pub(super) fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
+    pub fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
         {
             let mut groups = self.lock();
             if groups.closed {
@@ -257,7 +263,7 @@ impl Children {
         let group = child.id() as libc::pid_t;
         groups.live.push(group);
         groups.leaders.push(Leader { group, program: cmd.get_program().to_owned(), stuck: false });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some((held, spawned)) = HOLD_NEXT.take() {
             self.held.lock().unwrap_or_else(PoisonError::into_inner).push((group, held));
             let _ = spawned.send(group);
@@ -277,7 +283,7 @@ impl Children {
     /// Forget `child`'s group, then reap it. Forgetting comes first, so
     /// `kill_all` never signals a group id whose leader was reaped and whose
     /// pid may have been reused.
-    pub(super) fn reap(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
+    pub fn reap(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
         let pid = child.id() as libc::pid_t;
         {
             let mut groups = self.lock();
@@ -307,7 +313,7 @@ impl Children {
     /// group isn't checked, only the leader. The group scan reads all of
     /// /proc, which a loaded host can slow: one begun before REAP_WAIT ends
     /// may still end after it, so this returns by REAP_WAIT plus that scan.
-    pub(super) fn reap_killed(&'static self, mut child: Child) -> Option<ExitStatus> {
+    pub fn reap_killed(&'static self, mut child: Child) -> Option<ExitStatus> {
         let group = child.id() as libc::pid_t;
         let end = Instant::now() + REAP_WAIT;
         loop {
@@ -331,7 +337,7 @@ impl Children {
                     leader.stuck = true;
                 }
                 let _ = std::thread::Builder::new().name("reaper".into()).spawn(move || {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     self.wait_until_released(&child);
                     wait_exited(&child);
                     // The leader is exited but unreaped, so `group` is still
@@ -352,7 +358,7 @@ impl Children {
     /// after the wait kills its own child (see `spawn`). Doesn't wait for
     /// anything to exit: the probe and reaper threads (or init, once we exit)
     /// reap them.
-    pub(super) fn kill_all(&self) {
+    pub(crate) fn kill_all(&self) {
         let mut groups = self.lock();
         groups.closed = true;
         let deadline = Instant::now() + SPAWN_WAIT;
@@ -378,7 +384,7 @@ impl Children {
 
     /// Whether a child of `program` was left to a reaper thread, SIGKILL not
     /// having ended it, and is not reaped yet: `spawn` refuses `program`.
-    pub(super) fn is_stuck(&self, program: &OsStr) -> bool {
+    pub fn is_stuck(&self, program: &OsStr) -> bool {
         self.lock().is_stuck(program)
     }
 
@@ -389,22 +395,22 @@ impl Children {
         self.groups.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(test)]
-    pub(super) fn contains(&self, pid: u32) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn contains(&self, pid: u32) -> bool {
         self.lock().live.contains(&(pid as libc::pid_t))
     }
 
     /// Test hook: hold back the reap of child `pid` as if SIGKILL couldn't end
     /// it, until the returned Sender is dropped.
-    #[cfg(test)]
-    pub(super) fn hold_reap(&self, pid: u32) -> std::sync::mpsc::Sender<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_reap(&self, pid: u32) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel();
         self.held.lock().unwrap_or_else(PoisonError::into_inner).push((pid as libc::pid_t, held));
         release
     }
 
     /// Test hook: whether the reap of `child` is held back.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn is_held(&self, child: &Child) -> bool {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         // Released holds go: their pids may be reused.
@@ -412,7 +418,7 @@ impl Children {
         held.iter().any(|(pid, _)| *pid == child.id() as libc::pid_t)
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn is_held(&self, _child: &Child) -> bool {
         false
     }
@@ -425,15 +431,15 @@ impl Children {
 
     /// Test hook: make `group` look as if a member SIGKILL couldn't end were
     /// still in it, until the returned Sender is dropped.
-    #[cfg(test)]
-    pub(super) fn hold_group(&self, group: u32) -> std::sync::mpsc::Sender<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_group(&self, group: u32) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel();
         self.held_groups.lock().unwrap_or_else(PoisonError::into_inner).push((group as libc::pid_t, held));
         release
     }
 
     /// Test hook: whether `group` is held as not empty.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn is_group_held(&self, group: libc::pid_t) -> bool {
         let mut held = self.held_groups.lock().unwrap_or_else(PoisonError::into_inner);
         // Released holds go: their group ids may be reused.
@@ -441,13 +447,13 @@ impl Children {
         held.iter().any(|(id, _)| *id == group)
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn is_group_held(&self, _group: libc::pid_t) -> bool {
         false
     }
 
     /// Test hook: wait until the reap of `child` is no longer held back.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn wait_until_released(&self, child: &Child) {
         let held = {
             let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -463,13 +469,13 @@ impl Children {
 }
 
 /// What `run_bounded_timed` got from a child.
-pub(super) struct BoundedRun {
+pub struct BoundedRun {
     /// The last OUTPUT_CAP bytes of its stdout.
-    pub(super) stdout: Vec<u8>,
+    pub stdout: Vec<u8>,
     /// The deadline came before its output was read to the end: the child was
     /// still running then and was killed, or had only just exited. So
     /// `stdout` may lack what it would have printed last.
-    pub(super) timed_out: bool,
+    pub timed_out: bool,
 }
 
 /// The last OUTPUT_CAP bytes of stdout of `cmd`, or None if it could not be
@@ -482,14 +488,14 @@ pub(super) struct BoundedRun {
 /// the call: their later writes get EPIPE. The child runs in
 /// `/` with stdin and stderr closed, so a planted file in an untrusted working
 /// directory can't be run. Its group is in CHILDREN while it runs.
-pub(super) fn run_bounded(cmd: &mut Command, deadline: Instant) -> Option<Vec<u8>> {
+pub fn run_bounded(cmd: &mut Command, deadline: Instant) -> Option<Vec<u8>> {
     run_bounded_with(&CHILDREN, cmd, deadline)
 }
 
 /// `run_bounded`, also telling whether the deadline cut the child short
 /// (`BoundedRun::timed_out`), so a caller can tell that from a child that
 /// finished without printing what it looks for.
-pub(super) fn run_bounded_timed(cmd: &mut Command, deadline: Instant) -> Option<BoundedRun> {
+pub fn run_bounded_timed(cmd: &mut Command, deadline: Instant) -> Option<BoundedRun> {
     run_bounded_timed_with(&CHILDREN, cmd, deadline)
 }
 
@@ -497,8 +503,8 @@ pub(super) fn run_bounded_timed(cmd: &mut Command, deadline: Instant) -> Option<
 /// through whichever `Children` spawns it, held from before `spawn` returns
 /// it, so it is held even if it is killed before its pid could be read.
 /// Returns the release and the receiver of that child's pid.
-#[cfg(test)]
-pub(super) fn hold_next_reap() -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<libc::pid_t>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn hold_next_reap() -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<libc::pid_t>) {
     let (release, held) = std::sync::mpsc::channel();
     let (spawned, pid) = std::sync::mpsc::channel();
     HOLD_NEXT.set(Some((held, spawned)));
@@ -552,7 +558,7 @@ fn run_bounded_timed_with(children: &'static Children, cmd: &mut Command, deadli
 
 /// Whether `child` has exited, without reaping it: its pid stays reserved, so
 /// it is still safe to signal as a process group id.
-pub(super) fn has_exited(child: &Child) -> std::io::Result<bool> {
+pub fn has_exited(child: &Child) -> std::io::Result<bool> {
     // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill in.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is a valid, writable siginfo_t; WNOWAIT leaves the child
@@ -681,8 +687,8 @@ mod tests {
 
     use std::sync::mpsc;
 
-    use crate::probe::tests::{is_our_zombie, live_with, promptly, sleep_token};
-    use crate::probe::{SCRIPTS, wait_until};
+    use crate::test_support::{SCRIPTS, wait_until};
+    use crate::test_support::{is_our_zombie, live_with, promptly, sleep_token};
 
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
@@ -1507,7 +1513,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn group_has_live_member_reads_stat_only_where_getpgid_finds_no_other_group() {
-        use crate::probe::tests::Scratch;
+        use crate::test_support::Scratch;
         let scratch = Scratch::new("procpgid");
         let mut leader = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
@@ -1559,7 +1565,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn group_has_live_member_reads_procfs_without_trusting_it() {
-        use crate::probe::tests::Scratch;
+        use crate::test_support::Scratch;
         let scratch = Scratch::new("procfs");
         let group = 4242;
         // A /proc entry: its name, its stat, and its tasks' stats. Each case:
@@ -1635,7 +1641,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn group_has_live_member_skips_a_procfs_of_another_pid_namespace() {
-        use crate::probe::tests::Scratch;
+        use crate::test_support::Scratch;
         let scratch = Scratch::new("procns");
         let group = 4242;
         let ours = std::process::id().to_string();

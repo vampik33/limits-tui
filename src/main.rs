@@ -1,11 +1,10 @@
-mod probe;
 mod ui;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use probe::{FetchOk, ProbeError, ProbeResult, Provider, unix_now};
+use limits_plugin::{FetchOk, ProbeError, ProbeResult, Provider, unix_now};
 
 const PROBE_RETRY: Duration = Duration::from_secs(60);
 /// A running probe answers through a channel that `event::poll` can't watch,
@@ -16,9 +15,17 @@ const AFTER_RESET: i64 = 15;
 /// Width the `--help` env line wraps at.
 const HELP_WIDTH: usize = 60;
 
-/// The providers the app shows, in row order.
+/// The providers the app shows, in row order: one per enabled provider feature.
 fn providers() -> Vec<&'static dyn Provider> {
-    vec![&probe::claude::Claude, &probe::codex::Codex, &probe::devin::Devin]
+    let providers: &[&'static dyn Provider] = &[
+        #[cfg(feature = "claude")]
+        &limits_claude::Claude,
+        #[cfg(feature = "codex")]
+        &limits_codex::Codex,
+        #[cfg(feature = "devin")]
+        &limits_devin::Devin,
+    ];
+    providers.to_vec()
 }
 
 /// Result of one probe fetch, tagged with its source's index in `App::sources`.
@@ -194,15 +201,19 @@ fn help_text(providers: &[&'static dyn Provider]) -> String {
         line.push_str(word);
     }
     lines.push(line);
+    let title = if names.is_empty() {
+        "usage limits in one TUI (no providers built in)".to_string()
+    } else {
+        format!("{} usage limits in one TUI", names.join(" / "))
+    };
     format!(
-        "limits-tui — {} usage limits in one TUI\n\
+        "limits-tui — {title}\n\
          \n\
          Usage: limits-tui [--once]\n\
          \n\
          Keys: r refresh all · q / Esc / Ctrl-C quit\n\
          \n\
          {}",
-        names.join(" / "),
         lines.join("\n")
     )
 }
@@ -263,7 +274,7 @@ fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal);
     // Probes still running are on detached threads that die with us.
-    probe::kill_children();
+    limits_plugin::kill_children();
     ratatui::restore();
     result
 }
@@ -302,20 +313,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use probe::{Brand, DEFAULT_POLL, ErrorCode, UsageWindow};
-
-    const CLAUDE: usize = 0;
-    const CODEX: usize = 1;
-    const DEVIN: usize = 2;
+    use limits_plugin::{Brand, DEFAULT_POLL, ErrorCode, UsageWindow};
 
     /// An app with every source due a minute after `now`.
-    fn app_at(now: Instant) -> App {
-        let mut app = App::new(providers());
-        for s in app.sources.iter_mut() {
-            s.state.next_at = now + Duration::from_secs(60);
-        }
-        app
-    }
 
     #[test]
     fn start_probe_marks_busy_and_moves_next_at_ahead() {
@@ -327,81 +327,6 @@ mod tests {
         assert!(src.next_at >= now + DEFAULT_POLL, "a running probe must not stay due");
         src.start_probe(false);
         assert!(!src.updating);
-    }
-
-    #[test]
-    fn poll_wait_checks_often_while_a_probe_runs() {
-        let now = Instant::now();
-        let mut app = app_at(now);
-        // Codex was due; starting its probe must not leave the wakeup in the past.
-        app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
-        app.sources[CODEX].state.start_probe(false);
-        assert_eq!(poll_wait(&app, now), PROBE_CHECK);
-    }
-
-    #[test]
-    fn poll_wait_is_one_second_when_idle() {
-        let now = Instant::now();
-        assert_eq!(poll_wait(&app_at(now), now), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn poll_wait_is_short_for_a_due_fetch_but_never_zero() {
-        let now = Instant::now();
-        let mut app = app_at(now);
-        app.sources[CLAUDE].state.next_at = now + Duration::from_millis(40);
-        assert_eq!(poll_wait(&app, now), Duration::from_millis(40));
-        app.sources[CLAUDE].state.next_at = now - Duration::from_secs(1);
-        assert_eq!(poll_wait(&app, now), Duration::from_millis(10));
-    }
-
-    #[test]
-    fn busy_overdue_source_does_not_pin_the_wakeup() {
-        let now = Instant::now();
-        let mut app = app_at(now);
-        // A probe that outran DEFAULT_POLL (a timeout above 300 s): its next_at has passed.
-        app.sources[CODEX].state.busy = true;
-        app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
-        assert_eq!(next_wakeup(&app), Some(now + Duration::from_secs(60)));
-        assert_eq!(poll_wait(&app, now), PROBE_CHECK, "must not spin at the 10 ms floor");
-        // Once the probe's result is applied, its next fetch counts again.
-        app.sources[CODEX].state.apply(window_resetting_at(unix_now() + 30));
-        assert!(!app.sources[CODEX].state.busy);
-        assert_eq!(next_wakeup(&app), Some(app.sources[CODEX].state.next_at));
-    }
-
-    #[test]
-    fn busy_source_due_soon_does_not_shorten_the_probe_check() {
-        let now = Instant::now();
-        let mut app = app_at(now);
-        app.sources[DEVIN].state.busy = true;
-        app.sources[DEVIN].state.next_at = now + Duration::from_millis(40);
-        assert_eq!(poll_wait(&app, now), PROBE_CHECK);
-    }
-
-    #[test]
-    fn idle_overdue_source_still_wakes_at_once_beside_a_busy_one() {
-        let now = Instant::now();
-        let mut app = app_at(now);
-        app.sources[CODEX].state.busy = true;
-        app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
-        app.sources[DEVIN].state.next_at = now - Duration::from_secs(1);
-        assert_eq!(next_wakeup(&app), Some(app.sources[DEVIN].state.next_at));
-        assert_eq!(poll_wait(&app, now), Duration::from_millis(10));
-        app.sources[DEVIN].state.next_at = now + Duration::from_millis(40);
-        assert_eq!(poll_wait(&app, now), Duration::from_millis(40));
-    }
-
-    #[test]
-    fn all_sources_busy_waits_probe_check() {
-        let now = Instant::now();
-        let mut app = app_at(now);
-        for s in app.sources.iter_mut().map(|s| &mut s.state) {
-            s.busy = true;
-            s.next_at = now - Duration::from_secs(1);
-        }
-        assert_eq!(next_wakeup(&app), None);
-        assert_eq!(poll_wait(&app, now), PROBE_CHECK);
     }
 
     fn ok(plan: Option<&str>, overage_micros: Option<i64>) -> ProbeResult {
@@ -508,27 +433,30 @@ mod tests {
     }
 
     #[test]
-    fn registry_keeps_the_row_order_ids_and_the_resolve_mode() {
+    fn registry_has_exactly_the_enabled_features_in_order() {
         let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
-        assert_eq!(ids, ["claude", "codex", "devin"]);
-        let modes: Vec<_> = providers().iter().filter_map(|p| p.hidden_mode()).map(|(arg, _)| arg).collect();
-        assert_eq!(modes, [probe::devin::RESOLVE_ARG]);
-        let polls: Vec<_> = providers().iter().map(|p| p.poll()).collect();
-        assert_eq!(polls, [Duration::from_secs(15), DEFAULT_POLL, DEFAULT_POLL]);
+        let want: Vec<_> = [
+            ("claude", cfg!(feature = "claude")),
+            ("codex", cfg!(feature = "codex")),
+            ("devin", cfg!(feature = "devin")),
+        ]
+        .into_iter()
+        .filter_map(|(id, on)| on.then_some(id))
+        .collect();
+        assert_eq!(ids, want);
     }
 
     #[test]
-    fn help_text_is_unchanged_for_the_built_in_providers() {
+    fn help_text_with_no_providers_says_so() {
         assert_eq!(
-            help_text(&providers()),
-            "limits-tui — Claude / Codex / Devin usage limits in one TUI\n\
+            help_text(&[]),
+            "limits-tui — usage limits in one TUI (no providers built in)\n\
              \n\
              Usage: limits-tui [--once]\n\
              \n\
              Keys: r refresh all · q / Esc / Ctrl-C quit\n\
              \n\
-             Runs fine over SSH. Env: CODEX_BIN, CODEX_LIMITS_TIMEOUT,\n\
-             DEVIN_CREDENTIALS, DEVIN_LIMITS_TIMEOUT."
+             Runs fine over SSH."
         );
     }
 
@@ -706,5 +634,125 @@ mod tests {
         let mut src = SourceState::new(Duration::from_secs(15));
         src.start_probe(false);
         assert!(src.next_at >= now + Duration::from_secs(15) && src.next_at < now + Duration::from_secs(16));
+    }
+
+    /// The tests of the built-in providers (rows, order, `--help`): they need every provider feature.
+    #[cfg(all(feature = "claude", feature = "codex", feature = "devin"))]
+    mod builtin {
+        use super::*;
+
+        const CLAUDE: usize = 0;
+
+        const CODEX: usize = 1;
+
+        const DEVIN: usize = 2;
+
+        fn app_at(now: Instant) -> App {
+            let mut app = App::new(providers());
+            for s in app.sources.iter_mut() {
+                s.state.next_at = now + Duration::from_secs(60);
+            }
+            app
+        }
+
+        #[test]
+        fn poll_wait_checks_often_while_a_probe_runs() {
+            let now = Instant::now();
+            let mut app = app_at(now);
+            // Codex was due; starting its probe must not leave the wakeup in the past.
+            app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
+            app.sources[CODEX].state.start_probe(false);
+            assert_eq!(poll_wait(&app, now), PROBE_CHECK);
+        }
+
+        #[test]
+        fn poll_wait_is_one_second_when_idle() {
+            let now = Instant::now();
+            assert_eq!(poll_wait(&app_at(now), now), Duration::from_secs(1));
+        }
+
+        #[test]
+        fn poll_wait_is_short_for_a_due_fetch_but_never_zero() {
+            let now = Instant::now();
+            let mut app = app_at(now);
+            app.sources[CLAUDE].state.next_at = now + Duration::from_millis(40);
+            assert_eq!(poll_wait(&app, now), Duration::from_millis(40));
+            app.sources[CLAUDE].state.next_at = now - Duration::from_secs(1);
+            assert_eq!(poll_wait(&app, now), Duration::from_millis(10));
+        }
+
+        #[test]
+        fn busy_overdue_source_does_not_pin_the_wakeup() {
+            let now = Instant::now();
+            let mut app = app_at(now);
+            // A probe that outran DEFAULT_POLL (a timeout above 300 s): its next_at has passed.
+            app.sources[CODEX].state.busy = true;
+            app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
+            assert_eq!(next_wakeup(&app), Some(now + Duration::from_secs(60)));
+            assert_eq!(poll_wait(&app, now), PROBE_CHECK, "must not spin at the 10 ms floor");
+            // Once the probe's result is applied, its next fetch counts again.
+            app.sources[CODEX].state.apply(window_resetting_at(unix_now() + 30));
+            assert!(!app.sources[CODEX].state.busy);
+            assert_eq!(next_wakeup(&app), Some(app.sources[CODEX].state.next_at));
+        }
+
+        #[test]
+        fn busy_source_due_soon_does_not_shorten_the_probe_check() {
+            let now = Instant::now();
+            let mut app = app_at(now);
+            app.sources[DEVIN].state.busy = true;
+            app.sources[DEVIN].state.next_at = now + Duration::from_millis(40);
+            assert_eq!(poll_wait(&app, now), PROBE_CHECK);
+        }
+
+        #[test]
+        fn idle_overdue_source_still_wakes_at_once_beside_a_busy_one() {
+            let now = Instant::now();
+            let mut app = app_at(now);
+            app.sources[CODEX].state.busy = true;
+            app.sources[CODEX].state.next_at = now - Duration::from_secs(1);
+            app.sources[DEVIN].state.next_at = now - Duration::from_secs(1);
+            assert_eq!(next_wakeup(&app), Some(app.sources[DEVIN].state.next_at));
+            assert_eq!(poll_wait(&app, now), Duration::from_millis(10));
+            app.sources[DEVIN].state.next_at = now + Duration::from_millis(40);
+            assert_eq!(poll_wait(&app, now), Duration::from_millis(40));
+        }
+
+        #[test]
+        fn all_sources_busy_waits_probe_check() {
+            let now = Instant::now();
+            let mut app = app_at(now);
+            for s in app.sources.iter_mut().map(|s| &mut s.state) {
+                s.busy = true;
+                s.next_at = now - Duration::from_secs(1);
+            }
+            assert_eq!(next_wakeup(&app), None);
+            assert_eq!(poll_wait(&app, now), PROBE_CHECK);
+        }
+
+        #[test]
+        fn registry_keeps_the_row_order_ids_and_the_resolve_mode() {
+            let ids: Vec<_> = providers().iter().map(|p| p.id()).collect();
+            assert_eq!(ids, ["claude", "codex", "devin"]);
+            let modes: Vec<_> = providers().iter().filter_map(|p| p.hidden_mode()).map(|(arg, _)| arg).collect();
+            assert_eq!(modes, [limits_devin::RESOLVE_ARG]);
+            let polls: Vec<_> = providers().iter().map(|p| p.poll()).collect();
+            assert_eq!(polls, [Duration::from_secs(15), DEFAULT_POLL, DEFAULT_POLL]);
+        }
+
+        #[test]
+        fn help_text_is_unchanged_for_the_built_in_providers() {
+            assert_eq!(
+                help_text(&providers()),
+                "limits-tui — Claude / Codex / Devin usage limits in one TUI\n\
+                 \n\
+                 Usage: limits-tui [--once]\n\
+                 \n\
+                 Keys: r refresh all · q / Esc / Ctrl-C quit\n\
+                 \n\
+                 Runs fine over SSH. Env: CODEX_BIN, CODEX_LIMITS_TIMEOUT,\n\
+                 DEVIN_CREDENTIALS, DEVIN_LIMITS_TIMEOUT."
+            );
+        }
     }
 }
