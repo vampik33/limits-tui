@@ -4,7 +4,8 @@ Rust TUI that shows Claude, Codex and Devin usage limits. User-facing setup is i
 
 ## Workflow
 
-- `master` is protected, admins included: branch, open a PR; no direct pushes.
+- `master` is protected by the `protect-default-branch` ruleset: branch and open a PR, no direct pushes. It requires one
+  approving review; the repository admin role can bypass it (`gh pr merge --admin`).
 - Before every commit that touches `src/`, `Cargo.toml` or `Cargo.lock`, run the `verify` skill
   (`.claude/skills/verify/verify.sh`). Plain `cargo test` doesn't drive the TUI.
   `verify.sh quick` (fmt, clippy, tests) is enough for test-only changes; anything in `src/` needs the full run.
