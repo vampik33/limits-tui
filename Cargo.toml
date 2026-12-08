@@ -5,16 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["claude", "codex", "devin"]
+default = ["claude", "codex", "devin", "external"]
 claude = ["dep:limits-claude"]
 codex = ["dep:limits-codex"]
 devin = ["dep:limits-devin"]
+external = ["dep:limits-external"]
 
 [dependencies]
 crossterm = "0.29.0"
 limits-claude = { workspace = true, optional = true }
 limits-codex = { workspace = true, optional = true }
 limits-devin = { workspace = true, optional = true }
+limits-external = { workspace = true, optional = true }
 limits-plugin.workspace = true
 ratatui = "0.30.2"
 
@@ -32,6 +34,7 @@ libc = "0.2.191"
 limits-claude = { path = "crates/limits-claude" }
 limits-codex = { path = "crates/limits-codex" }
 limits-devin = { path = "crates/limits-devin" }
+limits-external = { path = "crates/limits-external" }
 limits-plugin = { path = "crates/limits-plugin" }
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
 toml = "1.2.1"

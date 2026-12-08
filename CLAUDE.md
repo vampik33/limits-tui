@@ -16,7 +16,8 @@ Rust TUI that shows Claude, Codex and Devin usage limits. User-facing setup is i
 
 A cargo workspace: the `limits-tui` binary at the root, one crate per plugin in `crates/`.
 
-- `src/main.rs`: CLI flags, `--help`, `--once`, the event loop, and `providers()`, the plugin registry (row order).
+- `src/main.rs`: CLI flags, `--help`, `--once`, the event loop, and `providers()`, the plugin registry (row order):
+  `builtins()` plus the external plugins `crates/limits-external` finds (protocol in `docs/plugins.md`).
   Each provider is an optional dependency behind a cargo feature of the same name (`claude`, `codex`, `devin`, all on
   by default). `src/ui.rs`: drawing, one row per provider.
 - `crates/limits-plugin`: the base plugin. `lib.rs` holds the `Provider` trait (id, brand, poll, staleness, `--help`

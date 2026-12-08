@@ -1,0 +1,6 @@
+#!/bin/sh
+# limits-tui demo plugin: one made-up 5h window at 40%, resetting in an hour.
+# The protocol is in docs/plugins.md.
+[ "$1" = fetch ] || exit 2
+now=$(date +%s)
+printf '{"protocol":1,"ok":{"windows":[{"label":"5h","used_percent":40,"resets_at":%s}],"plan":"demo"}}\n' "$((now + 3600))"

@@ -25,7 +25,8 @@ From the repo root:
 - One `PASS`/`FAIL` line per step. The first `FAIL` stops the run and prints the last 40 lines of that step's log. Exit 0 only when every step passed: read the whole output and the exit code, never through a pipe.
 - `WARN once: <source>: error ...`: that source answered with an error (logged out, offline, rate-limited). That is account state, not the change: say so in the report, don't count it as that source working.
 - `quit-kills`: the TUI runs again with a fake codex (`CODEX_BIN`) that never answers and keeps a background job in its process group; after `q` both must be gone (dead or zombie) within 3 s. On failure it names the surviving pids and kills the fake's group.
-- Evidence: `target/verify/screen-start.txt`, `screen-refresh.txt`, `screen-exit.txt` (the TUI as drawn), `once.log`, `quit-kills.log` (the fake's pids); each step's log is `target/verify/<step>.log`.
+- `plugin`: a copy of `examples/plugins/demo` in a private `LIMITS_TUI_PLUGIN_DIR` must add `demo: 5h=40% ... plan=demo` as the fourth `--once` line and a Demo row to the TUI; made group-writable, it must be skipped (`plugin demo: demo: writable by group or others` on stderr). The other run steps use an empty private plugin directory, so your installed plugins don't affect them.
+- Evidence: `target/verify/screen-start.txt`, `screen-refresh.txt`, `screen-exit.txt` (the TUI as drawn), `screen-plugin.txt`, `once.log`, `plugin-once.log`, `quit-kills.log` (the fake's pids); each step's log is `target/verify/<step>.log`.
 
 ## Not covered
 

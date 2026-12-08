@@ -19,6 +19,7 @@ Claude, Codex and Devin usage limits in one terminal UI.
   and when it resets. Other windows a service adds are not shown.
 - Read-only: it reads what each tool already stores and never changes your accounts.
 - Runs fine over SSH; `--once` prints plain lines for scripts.
+- Other services can be added as plugins: separate programs, no rebuild (see [Plugins](#plugins)).
 
 ## Requirements
 
@@ -38,8 +39,8 @@ cargo install --path .
 
 This installs `limits-tui` to `~/.cargo/bin`.
 
-Each service is a plugin behind a cargo feature (`claude`, `codex`, `devin`), all on by default. To build only some
-of them:
+Each service is a plugin behind a cargo feature (`claude`, `codex`, `devin`), all on by default, as is `external`,
+which loads [plugins](#plugins). To build only some of them:
 
 ```sh
 cargo install --path . --no-default-features --features claude,codex
@@ -118,6 +119,13 @@ API server configured there (by default `https://server.codeium.com`) for your q
 over https. The server's address is looked up in a short-lived copy of limits-tui, so a DNS lookup that hangs is
 stopped at `DEVIN_LIMITS_TIMEOUT` instead of running on in the background.
 
+### Plugins
+
+A plugin is a folder in `~/.config/limits-tui/plugins` (or `$LIMITS_TUI_PLUGIN_DIR`) holding a `plugin.json` and a
+program that prints the usage as JSON. limits-tui runs it only if it and its folder are yours and not writable by
+others; a plugin whose `id` is `claude`, `codex` or `devin` replaces that service's row. The protocol and a demo to
+copy are in [docs/plugins.md](docs/plugins.md).
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -126,6 +134,7 @@ stopped at `DEVIN_LIMITS_TIMEOUT` instead of running on in the background.
 | `CODEX_LIMITS_TIMEOUT` | `15` | seconds a Codex check may take |
 | `DEVIN_CREDENTIALS` | `~/.local/share/devin/credentials.toml` | Devin credentials file |
 | `DEVIN_LIMITS_TIMEOUT` | `15` | seconds a Devin check may take |
+| `LIMITS_TUI_PLUGIN_DIR` | `~/.config/limits-tui/plugins` | the plugin directory (an absolute path) |
 
 ## What the screen shows
 
@@ -151,7 +160,8 @@ stopped at `DEVIN_LIMITS_TIMEOUT` instead of running on in the background.
 
 The repository is a cargo workspace. `crates/limits-plugin` is the base plugin: the `Provider` trait and the helpers
 probes share (child processes with deadlines, bounded file reads, a safe `PATH`). `crates/limits-claude`,
-`crates/limits-codex` and `crates/limits-devin` each implement `Provider` for one service.
+`crates/limits-codex` and `crates/limits-devin` each implement `Provider` for one service; `crates/limits-external`
+implements it for plugin programs and finds them.
 
 To add a service: create `crates/limits-<name>` depending on `limits-plugin` (and on it with the `test-support`
 feature under `[dev-dependencies]` for the shared test helpers), implement `Provider`, then add an optional

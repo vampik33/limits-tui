@@ -691,6 +691,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "limits-external"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "libc",
+ "limits-plugin",
+ "serde_json",
+]
+
+[[package]]
 name = "limits-plugin"
 version = "0.1.0"
 dependencies = [
@@ -706,6 +716,7 @@ dependencies = [
  "limits-claude",
  "limits-codex",
  "limits-devin",
+ "limits-external",
  "limits-plugin",
  "ratatui",
 ]
