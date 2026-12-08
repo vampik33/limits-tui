@@ -854,6 +854,7 @@ mod tests {
         let start = Instant::now();
         let result = find_codex(start + Duration::from_secs(60));
         let elapsed = start.elapsed();
+        assert!(LOOKING_UP.is_held(), "the refused lookup let go of the stuck one's slot");
         drop(turn);
         let e = result.err().expect("refused while the earlier lookup is stuck");
         assert_eq!((e.code, e.detail.as_str()), (ErrorCode::Failed, "an earlier codex lookup is stuck"));

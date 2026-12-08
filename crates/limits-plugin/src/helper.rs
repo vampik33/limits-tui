@@ -63,7 +63,9 @@ impl OneAtATime {
 
     /// The slot, or `None` while another helper holds it.
     pub fn claim(&'static self) -> Option<Turn> {
-        (!self.0.swap(true, Ordering::AcqRel)).then_some(Turn(&self.0))
+        // `then`, not `then_some`: a Turn built for a refused claim would let go of
+        // the holder's slot when dropped.
+        (!self.0.swap(true, Ordering::AcqRel)).then(|| Turn(&self.0))
     }
 
     /// Whether a helper holds the slot.
@@ -124,7 +126,10 @@ mod tests {
             })
         });
         entered.recv_timeout(Duration::from_secs(5)).expect("the first helper never started");
-        assert!(SLOT.claim().is_none(), "claimed while the first helper is stuck");
+        for _ in 0..3 {
+            assert!(SLOT.claim().is_none(), "claimed while the first helper is stuck");
+            assert!(SLOT.is_held(), "a refused claim let go of the stuck helper's slot");
+        }
 
         // Once it answers, the slot is already free.
         drop(release);
@@ -164,7 +169,10 @@ mod tests {
     fn one_at_a_time_refuses_a_second_claim_until_the_first_is_dropped() {
         static SLOT: OneAtATime = OneAtATime::new();
         let turn = SLOT.claim().expect("free at first");
-        assert!(SLOT.is_held() && SLOT.claim().is_none());
+        for _ in 0..3 {
+            assert!(SLOT.claim().is_none(), "claimed twice");
+            assert!(SLOT.is_held(), "a refused claim let go of the holder's slot");
+        }
         drop(turn);
         assert!(!SLOT.is_held() && SLOT.claim().is_some());
     }

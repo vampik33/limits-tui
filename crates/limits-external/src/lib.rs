@@ -805,6 +805,7 @@ mod tests {
             found.skipped,
             [(scratch.0.display().to_string(), "an earlier plugin discovery is stuck".to_string())]
         );
+        assert!(SLOT.is_held(), "the refused discovery let go of the stuck one's slot");
         // Once the stuck one ends, discovery runs again and lets go when done.
         drop(turn);
         let found = discover_with(scratch.0.clone(), &SLOT, Duration::from_secs(5));
