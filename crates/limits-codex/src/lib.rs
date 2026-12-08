@@ -1318,7 +1318,7 @@ mod tests {
         );
         let d = expect_ok(result);
         assert_eq!(d.windows.len(), 1);
-        assert_eq!((d.windows[0].label, d.windows[0].used_percent), ("5h", 5.0));
+        assert_eq!((&*d.windows[0].label, d.windows[0].used_percent), ("5h", 5.0));
         assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     }
 
@@ -1924,7 +1924,7 @@ mod tests {
             "rateLimits": {"primary": window(10080), "secondary": window(300), "planType": "plus"}
         }))
         .unwrap();
-        let labels: Vec<_> = d.windows.iter().map(|w| w.label).collect();
+        let labels: Vec<_> = d.windows.iter().map(|w| &*w.label).collect();
         assert_eq!(labels, ["5h", "wk"]);
         assert_eq!(d.plan.as_deref(), Some("plus"));
     }
@@ -1975,7 +1975,7 @@ mod tests {
         let mut bad = window(300);
         bad["resetsAt"] = serde_json::json!(0.5);
         let d = normalize(&serde_json::json!({"rateLimits": {"primary": bad, "secondary": window(10080)}})).unwrap();
-        let labels: Vec<_> = d.windows.iter().map(|w| w.label).collect();
+        let labels: Vec<_> = d.windows.iter().map(|w| &*w.label).collect();
         assert_eq!(labels, ["wk"]);
     }
 
@@ -1986,7 +1986,7 @@ mod tests {
             "secondary": {"windowDurationMins": 10080.0, "usedPercent": 40, "resetsAt": 1_800_500_000.0},
         }}))
         .unwrap();
-        let windows: Vec<_> = d.windows.iter().map(|w| (w.label, w.resets_at)).collect();
+        let windows: Vec<_> = d.windows.iter().map(|w| (&*w.label, w.resets_at)).collect();
         assert_eq!(windows, [("5h", 1_800_000_000), ("wk", 1_800_500_000)]);
     }
 
@@ -2085,7 +2085,7 @@ mod tests {
             "rateLimits": {"primary": window_used("NaN".into()), "secondary": window(10080)}
         }))
         .unwrap();
-        let labels: Vec<_> = d.windows.iter().map(|w| w.label).collect();
+        let labels: Vec<_> = d.windows.iter().map(|w| &*w.label).collect();
         assert_eq!(labels, ["wk"]);
     }
 

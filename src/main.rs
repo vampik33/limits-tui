@@ -331,7 +331,7 @@ mod tests {
 
     fn ok(plan: Option<&str>, overage_micros: Option<i64>) -> ProbeResult {
         Ok(FetchOk {
-            windows: vec![UsageWindow { label: "day", used_percent: 30.4, resets_at: 1_800_000_000 }],
+            windows: vec![UsageWindow { label: "day".into(), used_percent: 30.4, resets_at: 1_800_000_000 }],
             plan: plan.map(String::from),
             overage_micros,
             fetched_at: 0,
@@ -364,7 +364,7 @@ mod tests {
 
     fn window_resetting_at(resets_at: i64) -> ProbeResult {
         Ok(FetchOk {
-            windows: vec![UsageWindow { label: "5h", used_percent: 1.0, resets_at }],
+            windows: vec![UsageWindow { label: "5h".into(), used_percent: 1.0, resets_at }],
             plan: None,
             overage_micros: None,
             fetched_at: 0,
@@ -395,7 +395,7 @@ mod tests {
     /// A fresh fetch with one 5h window at `percent`.
     fn canned(percent: f64) -> ProbeResult {
         Ok(FetchOk {
-            windows: vec![UsageWindow { label: "5h", used_percent: percent, resets_at: unix_now() + 3600 }],
+            windows: vec![UsageWindow { label: "5h".into(), used_percent: percent, resets_at: unix_now() + 3600 }],
             plan: None,
             overage_micros: None,
             fetched_at: unix_now(),

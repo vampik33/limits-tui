@@ -1151,7 +1151,7 @@ mod tests {
         status["dailyQuotaRemainingPercent"] = 70.0.into();
         status["overageBalanceMicros"] = 2_500_000.0.into();
         let d = normalize(&p, "key").unwrap();
-        let windows: Vec<_> = d.windows.iter().map(|w| (w.label, w.used_percent, w.resets_at)).collect();
+        let windows: Vec<_> = d.windows.iter().map(|w| (&*w.label, w.used_percent, w.resets_at)).collect();
         assert_eq!(windows, [("day", 30.0, 1_800_000_000), ("wk", 60.0, 1_800_500_000)]);
         assert_eq!(d.overage_micros, Some(2_500_000));
     }
@@ -1161,7 +1161,7 @@ mod tests {
         let mut p = two_window_payload();
         p["userStatus"]["planStatus"]["overageBalanceMicros"] = "2500000".into();
         let d = normalize(&p, "key").unwrap();
-        let windows: Vec<_> = d.windows.iter().map(|w| (w.label, w.used_percent, w.resets_at)).collect();
+        let windows: Vec<_> = d.windows.iter().map(|w| (&*w.label, w.used_percent, w.resets_at)).collect();
         assert_eq!(windows, [("day", 30.0, 1_800_000_000), ("wk", 60.0, 1_800_500_000)]);
         assert_eq!((d.plan.as_deref(), d.overage_micros), (Some("Pro"), Some(2_500_000)));
     }
