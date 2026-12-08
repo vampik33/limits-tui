@@ -255,11 +255,8 @@ mod tests {
         let mut app = App::new(crate::providers());
         app.sources[1].state = codex;
 
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
-        terminal.draw(|f| draw(f, &app)).unwrap();
-        let buffer = terminal.backend().buffer();
         // Rows: border, padding, Claude, Codex.
-        let row: String = (0..buffer.area.width).map(|x| buffer[(x, 3)].symbol()).collect();
+        let row = &screen(&app, 8)[3];
         assert!(row.contains("Codex"), "{row}");
         assert!(row.contains("not signed in"), "{row}");
     }

@@ -115,7 +115,10 @@ impl App {
     }
 }
 
-fn spawn_probe(index: usize, provider: &'static dyn Provider, tx: mpsc::Sender<FetchMsg>) {
+/// Mark `src` busy and run its provider's fetch on a worker thread.
+fn spawn_probe(index: usize, src: &mut Source, manual: bool, tx: &mpsc::Sender<FetchMsg>) {
+    src.state.start_probe(manual);
+    let (provider, tx) = (src.provider, tx.clone());
     std::thread::spawn(move || {
         let _ = tx.send(FetchMsg { index, result: provider.fetch() });
     });
@@ -135,8 +138,7 @@ fn refresh_due(app: &mut App, tx: &mpsc::Sender<FetchMsg>, manual: bool) {
             }
             continue;
         }
-        state.start_probe(manual);
-        spawn_probe(index, src.provider, tx.clone());
+        spawn_probe(index, src, manual, tx);
     }
 }
 
@@ -146,8 +148,7 @@ fn apply_msg(app: &mut App, msg: FetchMsg, tx: &mpsc::Sender<FetchMsg>) {
     let Some(src) = app.sources.get_mut(msg.index) else { return };
     src.state.apply(msg.result);
     if std::mem::take(&mut src.state.pending_manual) {
-        src.state.start_probe(true);
-        spawn_probe(msg.index, src.provider, tx.clone());
+        spawn_probe(msg.index, src, true, tx);
     }
 }
 
@@ -466,6 +467,16 @@ mod tests {
         assert!(wait >= Duration::from_secs(40) && wait <= Duration::from_secs(50), "{wait:?}");
     }
 
+    /// A fresh fetch with one 5h window at `percent`.
+    fn canned(percent: f64) -> ProbeResult {
+        Ok(FetchOk {
+            windows: vec![UsageWindow { label: "5h", used_percent: percent, resets_at: unix_now() + 3600 }],
+            plan: None,
+            overage_micros: None,
+            fetched_at: unix_now(),
+        })
+    }
+
     /// A provider with a canned answer, for the generic paths.
     pub(crate) struct Fake {
         pub(crate) id: &'static str,
@@ -481,12 +492,7 @@ mod tests {
             Brand { icon: "*", name: self.name, rgb: (1, 2, 3) }
         }
         fn fetch(&self) -> ProbeResult {
-            Ok(FetchOk {
-                windows: vec![UsageWindow { label: "5h", used_percent: self.percent, resets_at: unix_now() + 3600 }],
-                plan: None,
-                overage_micros: None,
-                fetched_at: unix_now(),
-            })
+            canned(self.percent)
         }
     }
 
@@ -610,12 +616,7 @@ mod tests {
             let seq = g.0;
             self.cv.notify_all();
             let _g = self.cv.wait_while(g, |(_, released)| *released < seq).unwrap();
-            Ok(FetchOk {
-                windows: vec![UsageWindow { label: "5h", used_percent: seq as f64, resets_at: unix_now() + 3600 }],
-                plan: None,
-                overage_micros: None,
-                fetched_at: unix_now(),
-            })
+            canned(seq as f64)
         }
     }
 
