@@ -33,6 +33,8 @@ struct SourceState {
     busy: bool,
     /// A manual refresh is in flight (for the "updating" dim).
     updating: bool,
+    /// The user asked for a refresh while a probe ran: start one more when its result lands.
+    pending_manual: bool,
     failures: u32,
     next_at: Instant,
     /// The provider's `poll()`.
@@ -41,7 +43,16 @@ struct SourceState {
 
 impl SourceState {
     fn new(poll: Duration) -> Self {
-        Self { last: None, error: None, busy: false, updating: false, failures: 0, next_at: Instant::now(), poll }
+        Self {
+            last: None,
+            error: None,
+            busy: false,
+            updating: false,
+            pending_manual: false,
+            failures: 0,
+            next_at: Instant::now(),
+            poll,
+        }
     }
 
     /// Mark a probe as started. Its result sets `next_at` through `apply`;
@@ -120,11 +131,23 @@ fn refresh_due(app: &mut App, tx: &mpsc::Sender<FetchMsg>, manual: bool) {
         if state.busy {
             if manual {
                 state.updating = true;
+                state.pending_manual = true;
             }
             continue;
         }
         state.start_probe(manual);
         spawn_probe(index, src.provider, tx.clone());
+    }
+}
+
+/// Apply a finished fetch. A manual refresh asked for while it ran may have
+/// been answered with data sampled before the press, so start one follow-up probe.
+fn apply_msg(app: &mut App, msg: FetchMsg, tx: &mpsc::Sender<FetchMsg>) {
+    let Some(src) = app.sources.get_mut(msg.index) else { return };
+    src.state.apply(msg.result);
+    if std::mem::take(&mut src.state.pending_manual) {
+        src.state.start_probe(true);
+        spawn_probe(msg.index, src.provider, tx.clone());
     }
 }
 
@@ -252,9 +275,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> std::io::Result<()> {
     loop {
         // Drain finished fetches.
         while let Ok(msg) = rx.try_recv() {
-            if let Some(src) = app.sources.get_mut(msg.index) {
-                src.state.apply(msg.result);
-            }
+            apply_msg(&mut app, msg, &tx);
         }
         refresh_due(&mut app, &tx, false);
 
@@ -546,6 +567,99 @@ mod tests {
         seen.sort();
         assert_eq!(seen, [0, 2, 3]);
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    /// A provider whose fetch blocks until the test releases it; `percent` is
+    /// the fetch's 1-based sequence number.
+    struct Gated {
+        name: &'static str,
+        /// (fetches started, releases granted)
+        gate: std::sync::Mutex<(u32, u32)>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Gated {
+        const fn new(name: &'static str) -> Self {
+            Self { name, gate: std::sync::Mutex::new((0, 0)), cv: std::sync::Condvar::new() }
+        }
+        fn wait_started(&self, n: u32) {
+            let g = self.gate.lock().unwrap();
+            let (_guard, timeout) =
+                self.cv.wait_timeout_while(g, Duration::from_secs(10), |(started, _)| *started < n).unwrap();
+            assert!(!timeout.timed_out(), "{}: fetch {n} never started", self.name);
+        }
+        fn started(&self) -> u32 {
+            self.gate.lock().unwrap().0
+        }
+        fn release(&self) {
+            self.gate.lock().unwrap().1 += 1;
+            self.cv.notify_all();
+        }
+    }
+
+    impl Provider for Gated {
+        fn id(&self) -> &'static str {
+            self.name
+        }
+        fn brand(&self) -> Brand {
+            Brand { icon: "*", name: self.name, rgb: (1, 2, 3) }
+        }
+        fn fetch(&self) -> ProbeResult {
+            let mut g = self.gate.lock().unwrap();
+            g.0 += 1;
+            let seq = g.0;
+            self.cv.notify_all();
+            let _g = self.cv.wait_while(g, |(_, released)| *released < seq).unwrap();
+            Ok(FetchOk {
+                windows: vec![UsageWindow { label: "5h", used_percent: seq as f64, resets_at: unix_now() + 3600 }],
+                plan: None,
+                overage_micros: None,
+                fetched_at: unix_now(),
+            })
+        }
+    }
+
+    /// An auto probe is in flight when the user presses r `presses` times: its
+    /// result is applied, then exactly one follow-up probe runs and lands.
+    fn manual_refresh_during_a_probe_runs_one_follow_up(gated: &'static Gated, presses: usize) {
+        let mut app = App::new(vec![gated as &dyn Provider]);
+        let (tx, rx) = mpsc::channel();
+        refresh_due(&mut app, &tx, false);
+        gated.wait_started(1);
+        for _ in 0..presses {
+            refresh_due(&mut app, &tx, true);
+        }
+        assert_eq!(gated.started(), 1, "no second probe while the first runs");
+        assert!(app.sources[0].state.busy && app.sources[0].state.updating);
+
+        gated.release();
+        let msg = rx.recv_timeout(Duration::from_secs(10)).expect("first probe answers");
+        apply_msg(&mut app, msg, &tx);
+        let state = &app.sources[0].state;
+        assert_eq!(state.last.as_ref().unwrap().windows[0].used_percent, 1.0);
+        assert!(state.busy && state.updating, "the press must start a follow-up probe, still dimmed");
+        gated.wait_started(2);
+
+        gated.release();
+        let msg = rx.recv_timeout(Duration::from_secs(10)).expect("follow-up answers");
+        apply_msg(&mut app, msg, &tx);
+        let state = &app.sources[0].state;
+        assert_eq!(state.last.as_ref().unwrap().windows[0].used_percent, 2.0);
+        assert!(!state.busy && !state.updating && !state.pending_manual);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "no third probe");
+        assert_eq!(gated.started(), 2);
+    }
+
+    #[test]
+    fn manual_refresh_during_a_probe_is_not_dropped() {
+        static GATED: Gated = Gated::new("one-press");
+        manual_refresh_during_a_probe_runs_one_follow_up(&GATED, 1);
+    }
+
+    #[test]
+    fn several_presses_during_a_probe_give_one_follow_up() {
+        static GATED: Gated = Gated::new("three-presses");
+        manual_refresh_during_a_probe_runs_one_follow_up(&GATED, 3);
     }
 
     /// The generic `apply` keeps Claude's old fixed 15 s cadence: whatever the
