@@ -455,10 +455,12 @@ pub fn fetch() -> ProbeResult {
 /// (`Children::spawn` refuses it).
 fn read_rate_limits(codex: &CodexBin, deadline: Instant) -> ProbeResult {
     let mut child =
-        CHILDREN.spawn(&mut app_server_command(codex, std::env::var_os("PATH").as_deref())).map_err(|e| {
+        CHILDREN.spawn(&mut app_server_command(codex, std::env::var_os("PATH").as_deref()), deadline).map_err(|e| {
             // Refused, not missing: codex may be installed all the same.
             if e.kind() == std::io::ErrorKind::ResourceBusy {
                 ProbeError::new(ErrorCode::Failed, "an earlier codex app-server is stuck")
+            } else if e.kind() == std::io::ErrorKind::TimedOut {
+                ProbeError::new(ErrorCode::Timeout, "codex app-server did not start in time")
             } else {
                 ProbeError::new(ErrorCode::Missing, format!("cannot start codex: {e}"))
             }
@@ -1072,7 +1074,10 @@ mod tests {
     fn spawn_group(script: &str) -> RegisteredChild {
         let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
         isolated_children()
-            .spawn(Command::new("/bin/sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::null()))
+            .spawn(
+                Command::new("/bin/sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::null()),
+                Instant::now() + Duration::from_secs(60),
+            )
             .unwrap()
     }
 
@@ -1178,6 +1183,7 @@ mod tests {
                         .stdin(Stdio::piped())
                         .stdout(Stdio::null())
                         .process_group(0),
+                    Instant::now() + Duration::from_secs(60),
                 )
                 .unwrap()
         };
@@ -1429,10 +1435,13 @@ mod tests {
         let mut child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
             CHILDREN
-                .spawn(&mut app_server_command(
-                    &CodexBin { path: codex, child_path: None },
-                    std::env::var_os("PATH").as_deref(),
-                ))
+                .spawn(
+                    &mut app_server_command(
+                        &CodexBin { path: codex, child_path: None },
+                        std::env::var_os("PATH").as_deref(),
+                    ),
+                    Instant::now() + Duration::from_secs(60),
+                )
                 .unwrap()
         };
         let mut rpc = Rpc::spawn(&mut child, Instant::now() + Duration::from_secs(5)).unwrap();

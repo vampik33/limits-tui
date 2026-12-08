@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 /// Most bytes of a bounded child's output kept: the last ones, where the
@@ -169,9 +169,10 @@ impl BoundedOutput {
 /// (fork and exec, which can stall on a hung mount) or a wait on a child or its
 /// output, so one probe's spawn never waits for another's, and `kill_all`
 /// waits at most SPAWN_WAIT, for spawns in flight. While a group SIGKILL
-/// couldn't empty waits in a reaper thread, no child of its program is spawned
-/// (`spawn`), so retries against a cause that persists (a hung mount) don't
-/// add one stuck child each.
+/// couldn't empty waits in a reaper thread, or a spawn is still stalled past
+/// its deadline, no child of its program is spawned (`spawn`), so retries
+/// against a cause that persists (a hung mount) don't add one stuck child, or
+/// one stalled spawn thread, each.
 pub struct Children {
     groups: Mutex<Groups>,
     /// Signalled at the end of each spawn, for `kill_all` to stop waiting.
@@ -195,15 +196,26 @@ struct Groups {
     /// Set by `kill_all`: no child is spawned after it.
     closed: bool,
     /// Spawns in flight: started, but their child not recorded yet.
-    spawning: usize,
+    spawning: Vec<Spawning>,
 }
 
 impl Groups {
     /// Whether a leader running `program` was left to a reaper thread and
-    /// is not reaped yet.
+    /// is not reaped yet, or a spawn of `program` is still in flight past
+    /// its deadline (stalled in exec).
     fn is_stuck(&self, program: &OsStr) -> bool {
+        let now = Instant::now();
         self.leaders.iter().any(|leader| leader.stuck && leader.program == program)
+            || self.spawning.iter().any(|spawn| spawn.deadline <= now && spawn.program == program)
     }
+}
+
+/// A spawn in flight.
+struct Spawning {
+    /// What it runs (`Command::get_program`).
+    program: OsString,
+    /// When its caller stops waiting for it.
+    deadline: Instant,
 }
 
 /// A recorded group's leader.
@@ -221,7 +233,7 @@ struct Leader {
 impl Children {
     pub(crate) const fn new() -> Self {
         Self {
-            groups: Mutex::new(Groups { live: Vec::new(), leaders: Vec::new(), closed: false, spawning: 0 }),
+            groups: Mutex::new(Groups { live: Vec::new(), leaders: Vec::new(), closed: false, spawning: Vec::new() }),
             spawn_done: Condvar::new(),
             #[cfg(any(test, feature = "test-support"))]
             held: Mutex::new(Vec::new()),
@@ -237,43 +249,99 @@ impl Children {
     /// without spawning while `kill_all` has begun, or while an earlier child of
     /// the same program is stuck (`is_stuck`), with ErrorKind::ResourceBusy:
     /// whatever kept SIGKILL from ending it would most likely catch this one
-    /// too.
-    pub fn spawn(&'static self, cmd: &mut Command) -> std::io::Result<RegisteredChild> {
+    /// too. Fails with ErrorKind::TimedOut if the child hasn't started by
+    /// `deadline` (`spawn_child_by`). `cmd` is left empty.
+    pub fn spawn(&'static self, cmd: &mut Command, deadline: Instant) -> std::io::Result<RegisteredChild> {
         cmd.current_dir("/").process_group(0);
-        self.spawn_child(cmd).map(|child| RegisteredChild { children: self, child: Some(child) })
+        let (child, forker) = self.spawn_child_by(cmd, deadline)?;
+        Ok(RegisteredChild { children: self, child: Some(child), _forker: forker })
+    }
+
+    /// `spawn_child` on a thread of its own, waited for only until
+    /// `deadline`: a spawn returns only once the child has exec'd, and exec
+    /// can stall indefinitely (a program, interpreter or directory on a hung
+    /// mount). Past `deadline` this fails with ErrorKind::TimedOut and leaves
+    /// the spawn to that thread, which kills and reaps the child if one ever
+    /// starts; until the spawn returns, `is_stuck` refuses its program. With
+    /// `deadline` already passed, nothing is spawned. Otherwise the thread
+    /// lives until the returned Forker is dropped, which must wait until the
+    /// child is reaped or left to a reaper thread: a child asked to get a
+    /// signal when its parent exits (PR_SET_PDEATHSIG, tied to the thread that
+    /// forked it) gets it then. `cmd` is left empty.
+    fn spawn_child_by(&'static self, cmd: &mut Command, deadline: Instant) -> std::io::Result<(Child, Forker)> {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the deadline passed before the spawn"));
+        }
+        let mut cmd = std::mem::replace(cmd, Command::new(""));
+        #[cfg(any(test, feature = "test-support"))]
+        let hold = HOLD_NEXT.take();
+        // Zero capacity: the child is handed over only to a caller still
+        // waiting, so one that gave up never leaves it unkilled in the channel.
+        let (handoff, handed) = mpsc::sync_channel(0);
+        let (release, released) = mpsc::channel::<()>();
+        std::thread::Builder::new().name("spawn".into()).spawn(move || {
+            #[cfg(any(test, feature = "test-support"))]
+            HOLD_NEXT.set(hold);
+            match handoff.send(self.spawn_child(&mut cmd, deadline)) {
+                // Fails once the Forker is dropped.
+                Ok(()) => {
+                    let _ = released.recv();
+                }
+                Err(mpsc::SendError(Ok(child))) => {
+                    // SAFETY: killpg only sends a signal. `child` leads the
+                    // group spawn_child created with process_group(0), and
+                    // only reap_killed below reaps it, so its pid, and with it
+                    // the group id, cannot have been reused.
+                    unsafe {
+                        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                    }
+                    self.reap_killed(child);
+                }
+                Err(mpsc::SendError(Err(_))) => {}
+            }
+        })?;
+        match handed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(spawned) => spawned.map(|child| (child, Forker { _release: release })),
+            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the child did not start by its deadline")),
+        }
     }
 
     /// Spawn `cmd`, which must set `process_group(0)`, and record its group.
-    /// The spawn runs outside the lock, counted in `spawning`; its child is
+    /// The spawn runs outside the lock, recorded in `spawning` with
+    /// `deadline`, when its caller stops waiting for it; its child is
     /// recorded under the lock, and if `kill_all` has begun by then, its group
     /// is killed there and then. So a child is spawned before `kill_all` and
     /// killed by it, killed by its own spawn, or never spawned. Only a spawn
     /// still stalled in exec when `kill_all` stops waiting (SPAWN_WAIT) and the
     /// process exits can leave a child that outlives the quit. A killed child is
     /// still returned, for the caller to reap through `reap`. Fails as `spawn`
-    /// does.
-    pub(crate) fn spawn_child(&self, cmd: &mut Command) -> std::io::Result<Child> {
+    /// does, short of its TimedOut (`spawn_child_by`).
+    pub(crate) fn spawn_child(&self, cmd: &mut Command, deadline: Instant) -> std::io::Result<Child> {
+        let program = cmd.get_program().to_owned();
         {
             let mut groups = self.lock();
             if groups.closed {
                 return Err(std::io::Error::other("quitting: no new child"));
             }
-            if groups.is_stuck(cmd.get_program()) {
+            if groups.is_stuck(&program) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::ResourceBusy,
                     "an earlier child of this program is stuck",
                 ));
             }
-            groups.spawning += 1;
+            groups.spawning.push(Spawning { program: program.clone(), deadline });
         }
         let spawned = cmd.spawn();
         let mut groups = self.lock();
-        groups.spawning -= 1;
+        if let Some(i) = groups.spawning.iter().position(|spawn| spawn.program == program && spawn.deadline == deadline)
+        {
+            groups.spawning.swap_remove(i);
+        }
         self.spawn_done.notify_all();
         let child = spawned?;
         let group = child.id() as libc::pid_t;
         groups.live.push(group);
-        groups.leaders.push(Leader { group, program: cmd.get_program().to_owned(), stuck: false });
+        groups.leaders.push(Leader { group, program, stuck: false });
         #[cfg(any(test, feature = "test-support"))]
         if let Some((held, spawned)) = HOLD_NEXT.take() {
             self.held.lock().unwrap_or_else(PoisonError::into_inner).push((group, held));
@@ -373,7 +441,7 @@ impl Children {
         let mut groups = self.lock();
         groups.closed = true;
         let deadline = Instant::now() + SPAWN_WAIT;
-        while groups.spawning > 0 {
+        while !groups.spawning.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -394,7 +462,8 @@ impl Children {
     }
 
     /// Whether a child of `program` was left to a reaper thread, SIGKILL not
-    /// having ended it, and is not reaped yet: `spawn` refuses `program`.
+    /// having ended it, and is not reaped yet, or a spawn of `program` is
+    /// still stalled past its deadline: `spawn` refuses `program`.
     pub fn is_stuck(&self, program: &OsStr) -> bool {
         self.lock().is_stuck(program)
     }
@@ -479,6 +548,13 @@ impl Children {
     }
 }
 
+/// The thread that spawned a child (`Children::spawn_child_by`): it lives
+/// until this is dropped.
+struct Forker {
+    /// Its release: the thread ends once this is dropped.
+    _release: mpsc::Sender<()>,
+}
+
 /// A child `Children::spawn` started, in a process group of its own that stays
 /// recorded until the child is reaped. It is reaped only by `kill` or when
 /// dropped (as `kill`), each of which forgets the group once it is empty, so
@@ -488,6 +564,8 @@ pub struct RegisteredChild {
     children: &'static Children,
     /// Taken by `kill` or the drop.
     child: Option<Child>,
+    /// Dropped after the child is reaped (fields drop after `Drop::drop`).
+    _forker: Forker,
 }
 
 impl RegisteredChild {
@@ -573,7 +651,10 @@ pub struct BoundedRun {
 /// can't be reached, but the read end is closed on return, so nothing outlives
 /// the call: their later writes get EPIPE. The child runs in
 /// `/` with stdin and stderr closed, so a planted file in an untrusted working
-/// directory can't be run. Its group is in CHILDREN while it runs.
+/// directory can't be run. Its group is in CHILDREN while it runs. A child
+/// that hasn't started by `deadline` (its exec stalled on a hung mount) is a
+/// timed-out run with no output, killed if it ever starts
+/// (`Children::spawn_child_by`). `cmd` is left empty.
 pub fn run_bounded(cmd: &mut Command, deadline: Instant) -> Option<Vec<u8>> {
     run_bounded_with(&CHILDREN, cmd, deadline)
 }
@@ -606,7 +687,14 @@ fn run_bounded_with(children: &'static Children, cmd: &mut Command, deadline: In
 fn run_bounded_timed_with(children: &'static Children, cmd: &mut Command, deadline: Instant) -> Option<BoundedRun> {
     // A non-interactive shell keeps its background jobs in this group.
     cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
-    let mut child = children.spawn_child(cmd).ok()?;
+    // Kept until the child is reaped (`Children::spawn_child_by`).
+    let (mut child, _forker) = match children.spawn_child_by(cmd, deadline) {
+        Ok(spawned) => spawned,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Some(BoundedRun { stdout: Vec::new(), timed_out: true });
+        }
+        Err(_) => return None,
+    };
     let mut output = BoundedOutput::new(child.stdout.take().expect("stdout is piped"));
 
     // (A) Wait for the child itself, not for stdout to close; failing to
@@ -776,6 +864,11 @@ mod tests {
     use crate::test_support::{SCRIPTS, wait_until};
     use crate::test_support::{is_our_zombie, live_with, promptly, sleep_token};
 
+    /// A deadline no test reaches.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);
@@ -914,14 +1007,14 @@ mod tests {
                     Ok(())
                 });
             }
-            let spawned = CHILDREN.spawn_child(&mut cmd);
+            let spawned = CHILDREN.spawn_child(&mut cmd, later());
             drop(forked_tx);
             let _ = tx.send(spawned.and_then(|mut child| CHILDREN.reap(&mut child)));
         });
         let mut byte = [0u8; 1];
         forked.read_exact(&mut byte).expect("the stalled spawn never forked");
         drop(forking);
-        assert!(wait_until(40, || CHILDREN.lock().spawning == 1), "the stalled spawn is not in flight");
+        assert!(wait_until(40, || CHILDREN.lock().spawning.len() == 1), "the stalled spawn is not in flight");
 
         let out = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
@@ -942,6 +1035,136 @@ mod tests {
         let status = status.expect("the stalled spawn failed");
         assert_eq!(status.signal(), Some(libc::SIGKILL), "the stalled spawn's child ended with {status:?}");
         assert!(CHILDREN.lock().live.is_empty());
+    }
+
+    /// `sh` with `script`, its spawn stalled for `stall` after the fork, as
+    /// exec stalls on a hung mount; the reader gets a byte once it has forked.
+    fn stalling(script: &str, stall: Duration) -> (Command, std::io::PipeReader) {
+        let (forked, forked_tx) = std::io::pipe().unwrap();
+        let mut cmd = sh(script);
+        // SAFETY: the hook runs in the forked child before exec and only
+        // makes async-signal-safe calls (write, nanosleep); it allocates
+        // nothing. `forked_tx` is owned by the hook, so its fd is open in the
+        // child.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::write(forked_tx.as_raw_fd(), b"f".as_ptr().cast(), 1);
+                std::thread::sleep(stall);
+                Ok(())
+            });
+        }
+        (cmd, forked)
+    }
+
+    /// A spawn stalled past the deadline doesn't hold run_bounded: it returns
+    /// timed out, with no output, by its deadline. Until the stalled spawn
+    /// returns, its program is refused and others are not; once it returns,
+    /// its child is killed and reaped.
+    #[test]
+    fn run_bounded_returns_by_its_deadline_when_its_spawn_stalls() {
+        static CHILDREN: Children = Children::new();
+        let token = sleep_token("stalledrun");
+        let (mut cmd, mut forked) = stalling(&format!("exec sleep 30 {token}"), Duration::from_secs(2));
+        let budget = Duration::from_millis(300);
+        let (run, elapsed) = {
+            // Held until the stalled child has forked.
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            let start = Instant::now();
+            let run = run_bounded_timed_with(&CHILDREN, &mut cmd, start + budget);
+            let elapsed = start.elapsed();
+            forked.read_exact(&mut [0u8; 1]).expect("the stalled spawn never forked");
+            (run, elapsed)
+        };
+        let run = run.expect("a stalled spawn was reported as a child that cannot start");
+        assert!(run.timed_out, "a stalled spawn was not reported timed out");
+        assert!(run.stdout.is_empty());
+        assert!(elapsed < budget + Duration::from_millis(500), "run_bounded waited {elapsed:?} for a stalled spawn");
+        assert!(CHILDREN.is_stuck("/bin/sh".as_ref()), "a spawn stalled past its deadline does not refuse its program");
+
+        let (refused, other) = {
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            let refused = run_bounded_with(&CHILDREN, &mut sh("echo ran"), later());
+            let mut echo = Command::new("/bin/echo");
+            echo.arg("ran");
+            (refused, run_bounded_with(&CHILDREN, &mut echo, later()))
+        };
+        assert_eq!(refused, None, "a program whose spawn is stalled was spawned again");
+        assert_eq!(other.as_deref(), Some(&b"ran\n"[..]), "another program was held up by a stalled spawn");
+
+        let settled = || {
+            let groups = CHILDREN.lock();
+            groups.spawning.is_empty() && groups.live.is_empty()
+        };
+        assert!(wait_until(100, settled), "the stalled spawn's child was never reaped");
+        assert!(!CHILDREN.is_stuck("/bin/sh".as_ref()), "the program is still refused once its spawn returned");
+        assert!(wait_until(40, || live_with(&token).is_empty()), "the stalled spawn's child outlived it");
+    }
+
+    /// `Children::spawn` fails with TimedOut by its deadline when the spawn
+    /// stalls, and the child is killed and reaped once it starts.
+    #[test]
+    fn spawn_fails_by_its_deadline_when_its_spawn_stalls() {
+        static CHILDREN: Children = Children::new();
+        let token = sleep_token("stalledspawn");
+        let (mut cmd, mut forked) = stalling(&format!("exec sleep 30 {token}"), Duration::from_secs(1));
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        let budget = Duration::from_millis(300);
+        let (spawned, elapsed) = {
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            let start = Instant::now();
+            let spawned = CHILDREN.spawn(&mut cmd, start + budget);
+            let elapsed = start.elapsed();
+            forked.read_exact(&mut [0u8; 1]).expect("the stalled spawn never forked");
+            (spawned.map(|child| child.id()), elapsed)
+        };
+        assert_eq!(spawned.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+        assert!(elapsed < budget + Duration::from_millis(500), "spawn waited {elapsed:?} for a stalled spawn");
+        let settled = || {
+            let groups = CHILDREN.lock();
+            groups.spawning.is_empty() && groups.live.is_empty()
+        };
+        assert!(wait_until(100, settled), "the stalled spawn's child was never reaped");
+        assert!(wait_until(40, || live_with(&token).is_empty()), "the stalled spawn's child outlived it");
+    }
+
+    /// The thread that forks a child lives until the child is reaped, so a
+    /// child set to die with it (PR_SET_PDEATHSIG, as Devin's lookup is)
+    /// isn't killed as soon as it starts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_set_to_die_with_the_thread_that_forked_it_lives_until_reaped() {
+        fn die_with_parent(cmd: &mut Command) {
+            // SAFETY: the hook runs in the forked child before exec and only
+            // calls prctl, which is async-signal-safe; it allocates nothing.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        static CHILDREN: Children = Children::new();
+        let mut cmd = sh("sleep 0.5; echo alive");
+        die_with_parent(&mut cmd);
+        let out = {
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            run_bounded_with(&CHILDREN, &mut cmd, Instant::now() + Duration::from_secs(5))
+        };
+        assert_eq!(out.as_deref(), Some(&b"alive\n"[..]), "run_bounded's child died with its spawn");
+
+        let mut cmd = sh("exec sleep 30");
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        die_with_parent(&mut cmd);
+        let child = {
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            CHILDREN.spawn(&mut cmd, later()).expect("cannot spawn")
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        let exited = child.has_exited().unwrap_or(true);
+        drop(child);
+        assert!(!exited, "a spawned child died with its spawn");
     }
 
     /// `script` run bounded with `budget` on another thread, its group
@@ -1005,24 +1228,32 @@ mod tests {
         assert!(wait_until(40, || !is_our_zombie(group)), "the reaper never reaped {group}");
     }
 
-    /// A child killed at once, before its group could be read on another
-    /// thread, is still held from its spawn: run_bounded gives up on its reap
-    /// after REAP_WAIT, and its group stays recorded until it is released.
+    /// A child killed at once, before its group could be read, is still held
+    /// from its spawn, even on the thread that spawned it: its group stays
+    /// recorded, its leader unreaped, until it is released.
     #[test]
     fn hold_next_reap_holds_a_child_killed_before_its_group_is_read() {
         static CHILDREN: Children = Children::new();
-        let (group, release, done, start) = run_held(&CHILDREN, "exec sleep 30", Duration::ZERO);
-        let out = done.recv_timeout(REAP_WAIT + Duration::from_secs(5)).expect("the bounded run never returned");
-        let elapsed = start.elapsed();
+        // Its spawn stalls past the deadline, so the spawn's own thread kills
+        // it as soon as it starts, and run_bounded never reads its group.
+        let (mut cmd, mut forked) = stalling("exec sleep 30", Duration::from_millis(300));
+        let (out, release, spawned) = {
+            // Held until the stalled child has forked.
+            let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
+            let (release, spawned) = hold_next_reap();
+            let out = run_bounded_with(&CHILDREN, &mut cmd, Instant::now() + Duration::from_millis(50));
+            forked.read_exact(&mut [0u8; 1]).expect("the stalled spawn never forked");
+            (out, release, spawned)
+        };
+        let group = spawned.recv_timeout(Duration::from_secs(10)).expect("the stalled spawn spawned no child");
+        assert!(group > 1, "bad group {group}");
         // Checked before the release, asserted after: a failed check must not
-        // leave the reaper waiting.
-        let recorded = CHILDREN.contains(group as u32);
-        // Exited, however long a busy machine takes SIGKILL to end it, and
-        // still unreaped while held.
+        // leave the reaper waiting. Exited, however long a busy machine takes
+        // SIGKILL to end it, and still unreaped while held.
         let unreaped = wait_until(200, || is_our_zombie(group));
+        let recorded = CHILDREN.contains(group as u32);
         drop(release);
         assert_eq!(out.as_deref(), Some(&b""[..]));
-        assert!(elapsed >= REAP_WAIT, "gave up on the reap after {elapsed:?}");
         assert!(recorded, "group {group} was forgotten before its leader was reaped");
         assert!(unreaped, "leader {group} was reaped while held, or never killed");
         assert!(wait_until(40, || !CHILDREN.contains(group as u32)), "group {group} is still recorded once released");
@@ -1038,7 +1269,7 @@ mod tests {
             let mut cmd = sh("exec sleep 30");
             cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd, later()).expect("cannot spawn")
         };
         let (release, spawned) = hold_next_reap();
         let other = std::thread::spawn(spawn).join().unwrap();
@@ -1152,7 +1383,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd, later()).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1188,7 +1419,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd, later()).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1224,7 +1455,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd, later()).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1335,7 +1566,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            children.spawn_child(cmd).expect("cannot spawn")
+            children.spawn_child(cmd, later()).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1376,7 +1607,7 @@ mod tests {
         };
         let (live, spawning) = {
             let groups = CHILDREN.lock();
-            (groups.live.clone(), groups.spawning)
+            (groups.live.clone(), groups.spawning.len())
         };
         let other = run_briefly(&CHILDREN, Command::new("echo").arg("other"));
         drop(release);
@@ -1515,7 +1746,7 @@ mod tests {
         cmd.current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         let child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn_child(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn_child(&mut cmd, later()).expect("cannot spawn")
         };
         let group = child.id() as libc::pid_t;
         assert!(group > 1, "bad group {group}");
@@ -1854,7 +2085,7 @@ mod tests {
         let mut cmd = sh(script);
         cmd.stdin(Stdio::null()).stdout(Stdio::null());
         let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-        children.spawn(&mut cmd).expect("cannot spawn")
+        children.spawn(&mut cmd, later()).expect("cannot spawn")
     }
 
     /// Wait until a process other than `leader`, whose own command line holds
@@ -1958,7 +2189,7 @@ mod tests {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = {
             let _forking = SCRIPTS.read().unwrap_or_else(|e| e.into_inner());
-            CHILDREN.spawn(&mut cmd).expect("cannot spawn")
+            CHILDREN.spawn(&mut cmd, later()).expect("cannot spawn")
         };
         let (stdin, stdout) = (child.take_stdin(), child.take_stdout());
         let again = (child.take_stdin().is_some(), child.take_stdout().is_some());
