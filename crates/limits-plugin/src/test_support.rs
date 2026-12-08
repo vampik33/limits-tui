@@ -181,10 +181,11 @@ pub fn live_with(token: &str) -> Vec<String> {
         .collect()
 }
 
-/// Holds `path` as if an earlier read of it were stuck, until dropped; None
-/// if it is already held.
+/// Holds `path` (and its symlink target, as it is now) as if an earlier read
+/// of it were stuck, until dropped; None if that read is already held.
 pub fn claim_read(path: &std::path::Path) -> Option<impl Sized> {
-    crate::ReadClaim::new(path)
+    let slot = crate::HelperSlot::new(path)?;
+    Some((slot, crate::TargetClaim::new(path)?))
 }
 
 /// JSON number tokens an f64 can't tell from a nearby int (a rounded

@@ -246,32 +246,85 @@ pub fn read_small_file(path: &std::path::Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))
 }
 
-/// Paths whose read helper hasn't returned yet.
-static READING: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Most read helpers one path may have running. A helper that is stuck holds
+/// its slot until its read returns; there can be several only when the path is
+/// a symlink repointed after each stall, or when finding its target stalls.
+const MAX_READ_HELPERS: usize = 4;
 
-/// A claim on a path in READING, released when dropped (also if a read panics).
-pub(crate) struct ReadClaim(std::path::PathBuf);
+/// The read helpers still running.
+struct Reading {
+    /// Helpers per path.
+    helpers: std::collections::BTreeMap<std::path::PathBuf, usize>,
+    /// What each helper past its symlink lookup reads: the path and, when the
+    /// path is a symlink, its target.
+    targets: std::collections::BTreeSet<ReadTarget>,
+}
 
-impl ReadClaim {
-    /// `None` while an earlier read of `path` is still running.
+type ReadTarget = (std::path::PathBuf, Option<std::path::PathBuf>);
+
+static READING: std::sync::Mutex<Reading> = std::sync::Mutex::new(Reading {
+    helpers: std::collections::BTreeMap::new(),
+    targets: std::collections::BTreeSet::new(),
+});
+
+fn reading() -> std::sync::MutexGuard<'static, Reading> {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A helper's slot for its path in READING, released when dropped (also if a
+/// read panics).
+pub(crate) struct HelperSlot(std::path::PathBuf);
+
+impl HelperSlot {
+    /// `None` while MAX_READ_HELPERS reads of `path` are still running.
     pub(crate) fn new(path: &std::path::Path) -> Option<Self> {
-        let mut reading = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        reading.insert(path.to_path_buf()).then(|| Self(path.to_path_buf()))
+        let mut reading = reading();
+        let count = reading.helpers.entry(path.to_path_buf()).or_insert(0);
+        (*count < MAX_READ_HELPERS).then(|| {
+            *count += 1;
+            Self(path.to_path_buf())
+        })
     }
 }
 
-impl Drop for ReadClaim {
+impl Drop for HelperSlot {
     fn drop(&mut self) {
-        READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+        let mut reading = reading();
+        if let Some(count) = reading.helpers.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                reading.helpers.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// A claim on what `path` refers to now, released when dropped.
+pub(crate) struct TargetClaim(ReadTarget);
+
+impl TargetClaim {
+    /// `None` while an earlier read of the same path and symlink target is
+    /// still running. Looks up the symlink, so it can block like the read.
+    pub(crate) fn new(path: &std::path::Path) -> Option<Self> {
+        let target = (path.to_path_buf(), std::fs::read_link(path).ok());
+        reading().targets.insert(target.clone()).then(|| Self(target))
+    }
+}
+
+impl Drop for TargetClaim {
+    fn drop(&mut self) {
+        reading().targets.remove(&self.0);
     }
 }
 
 /// `read_small_file`, given up at `deadline` with `TimedOut`. O_NONBLOCK
 /// doesn't bound a regular file's open or read on a stalled filesystem (a hard
 /// NFS mount), so the read runs on a helper thread. That read can't be
-/// cancelled: a stuck helper runs on past the probe, and until it returns a
-/// later read of the same path fails at once instead of adding another.
+/// cancelled: a stuck helper runs on past the probe. Until it returns, a later
+/// read of the same path fails at once instead of adding another, unless the
+/// path is a symlink that now points elsewhere: that target is read, up to
+/// MAX_READ_HELPERS helpers per path. Only the path's own symlink is compared,
+/// not a symlinked directory above it.
 pub fn read_small_file_until(path: &std::path::Path, deadline: std::time::Instant) -> std::io::Result<String> {
     read_until(path, deadline, read_small_file)
 }
@@ -282,12 +335,12 @@ fn read_until(
     read: impl FnOnce(&std::path::Path) -> std::io::Result<String> + Send + 'static,
 ) -> std::io::Result<String> {
     use std::io::{Error, ErrorKind};
-    let claim =
-        ReadClaim::new(path).ok_or_else(|| Error::new(ErrorKind::TimedOut, "an earlier read of the file is stuck"))?;
+    let stuck = || Error::new(ErrorKind::TimedOut, "an earlier read of the file is stuck");
+    let slot = HelperSlot::new(path).ok_or_else(stuck)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("read_small_file".into()).spawn(move || {
-        let result = read(&claim.0);
-        drop(claim);
+        let result = TargetClaim::new(&slot.0).ok_or_else(stuck).and_then(|_claim| read(&slot.0));
+        drop(slot);
         let _ = tx.send(result);
     })?;
     match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
@@ -1084,7 +1137,7 @@ mod tests {
         assert_eq!(read_small_file_until(&path, deadline).unwrap(), "{}");
         let missing = read_small_file_until(&scratch.path("nope"), deadline).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
-        assert!(READING.lock().unwrap().iter().all(|p| !p.starts_with(&scratch.0)), "claims are released");
+        assert!(reading().helpers.keys().all(|p| !p.starts_with(&scratch.0)), "claims are released");
     }
 
     #[test]
@@ -1117,9 +1170,90 @@ mod tests {
 
         // Once the stuck read returns, the path can be read again.
         release.send(()).unwrap();
-        assert!(wait_until(500, || !READING.lock().unwrap().contains(&path)), "the claim is released");
+        assert!(wait_until(500, || !reading().helpers.contains_key(&path)), "the claim is released");
         std::fs::write(&path, "fresh").unwrap();
         assert_eq!(read_small_file_until(&path, std::time::Instant::now() + Duration::from_secs(5)).unwrap(), "fresh");
+    }
+
+    /// Points the symlink `link` at `target`, replacing it if it exists.
+    fn repoint(link: &std::path::Path, target: &std::path::Path) {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn a_repointed_symlink_is_read_while_its_old_target_is_stuck() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let scratch = Scratch::new("read-until-repoint");
+        let link = scratch.path("capture");
+        repoint(&link, &scratch.path("stalled"));
+        let (release, read) = stalled_reader(&CALLS);
+        let err = promptly({
+            let link = link.clone();
+            move || read_until(&link, std::time::Instant::now() + Duration::from_millis(100), read).unwrap_err()
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // Still pointing at the stuck target: a retry fails at once without a new read.
+        let (_release2, read2) = stalled_reader(&CALLS);
+        let err = promptly({
+            let link = link.clone();
+            move || read_until(&link, std::time::Instant::now() + Duration::from_secs(60), read2).unwrap_err()
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Repointed at a healthy file: it is read although the old read is still stuck.
+        let fresh = scratch.path("fresh");
+        std::fs::write(&fresh, "fresh").unwrap();
+        repoint(&link, &fresh);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(promptly(move || read_small_file_until(&link, deadline).unwrap()), "fresh");
+        assert_eq!(reading().helpers.get(&scratch.path("capture")), Some(&1), "only the stuck helper is left");
+
+        release.send(()).unwrap();
+        assert!(wait_until(500, || !reading().helpers.contains_key(&scratch.path("capture"))), "the claim is released");
+    }
+
+    #[test]
+    fn stuck_helpers_per_path_are_capped() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let scratch = Scratch::new("read-until-cap");
+        let link = scratch.path("capture");
+        let mut releases = Vec::new();
+        // Each read sticks, and the symlink is repointed after each one.
+        for n in 0..MAX_READ_HELPERS {
+            repoint(&link, &scratch.path(&format!("stalled-{n}")));
+            let (release, read) = stalled_reader(&CALLS);
+            releases.push(release);
+            let err = promptly({
+                let link = link.clone();
+                move || read_until(&link, std::time::Instant::now() + Duration::from_millis(50), read).unwrap_err()
+            });
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "read {n}");
+        }
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), MAX_READ_HELPERS as u32);
+
+        // With every slot stuck, a new target fails at once without a helper.
+        let fresh = scratch.path("fresh");
+        std::fs::write(&fresh, "fresh").unwrap();
+        repoint(&link, &fresh);
+        let start = std::time::Instant::now();
+        let err = promptly({
+            let link = link.clone();
+            move || read_small_file_until(&link, std::time::Instant::now() + Duration::from_secs(60)).unwrap_err()
+        });
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert_eq!(reading().helpers.get(&link), Some(&MAX_READ_HELPERS));
+
+        // Once one stuck read returns, the path is read again.
+        releases.pop().unwrap().send(()).unwrap();
+        assert!(wait_until(500, || reading().helpers.get(&link) < Some(&MAX_READ_HELPERS)), "a slot is freed");
+        assert_eq!(read_small_file_until(&link, std::time::Instant::now() + Duration::from_secs(5)).unwrap(), "fresh");
+        drop(releases);
+        assert!(wait_until(500, || !reading().helpers.contains_key(&link)), "every slot is released");
+        assert!(reading().targets.iter().all(|(p, _)| p != &link), "every target claim is released");
     }
 
     #[test]
@@ -1143,6 +1277,6 @@ mod tests {
         let err =
             read_until(&path, std::time::Instant::now() + Duration::from_secs(5), |_| panic!("boom")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
-        assert!(wait_until(500, || !READING.lock().unwrap().contains(&path)), "the claim is released");
+        assert!(wait_until(500, || !reading().helpers.contains_key(&path)), "the claim is released");
     }
 }
