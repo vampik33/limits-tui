@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use limits_plugin::helper::{HelperError, OneAtATime, run_until};
 use limits_plugin::{
     Brand, ErrorCode, FetchOk, ProbeError, ProbeResult, Provider, UsageWindow, child, inherit_safe_path, json_f64,
     json_int, read_small_file_until, unix_now,
@@ -110,6 +111,10 @@ pub struct Discovery {
     pub skipped: Vec<(String, String)>,
 }
 
+/// Held while a discovery runs: one stuck on a stalled filesystem keeps later
+/// ones from adding another stuck thread each.
+static DISCOVERING: OneAtATime = OneAtATime::new();
+
 /// The plugins in the plugin directory (`plugin_root`), given up after
 /// DISCOVERY_TIMEOUT.
 pub fn discover() -> Discovery {
@@ -118,19 +123,23 @@ pub fn discover() -> Discovery {
         Ok(None) => return Discovery::default(),
         Err(reason) => return Discovery { providers: Vec::new(), skipped: vec![(PLUGIN_DIR_ENV.into(), reason)] },
     };
+    discover_with(root, &DISCOVERING, DISCOVERY_TIMEOUT)
+}
+
+/// `discover_in(root)` on a helper thread holding `slot`, given up after
+/// `timeout` (the filesystem may be stalled). While an earlier discovery still
+/// holds `slot`, `root` is skipped without starting another.
+fn discover_with(root: PathBuf, slot: &'static OneAtATime, timeout: Duration) -> Discovery {
     let label = root.display().to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("discover_plugins".into()).spawn(move || {
-        let _ = tx.send(discover_in(&root, Instant::now() + DISCOVERY_TIMEOUT));
+    let found = slot.claim().ok_or_else(|| "an earlier plugin discovery is stuck".to_string()).and_then(|turn| {
+        let deadline = Instant::now() + timeout;
+        run_until("discover_plugins", deadline, turn, move || discover_in(&root, deadline)).map_err(|e| match e {
+            HelperError::TimedOut => "plugin discovery timed out".to_string(),
+            HelperError::Spawn(e) => format!("plugin discovery could not start: {e}"),
+            HelperError::Panicked => "plugin discovery failed".to_string(),
+        })
     });
-    let reason = match spawned {
-        Err(e) => format!("plugin discovery could not start: {e}"),
-        Ok(_) => match rx.recv_timeout(DISCOVERY_TIMEOUT) {
-            Ok(found) => return found,
-            Err(_) => "plugin discovery timed out".to_string(),
-        },
-    };
-    Discovery { providers: Vec::new(), skipped: vec![(label, reason)] }
+    found.unwrap_or_else(|reason| Discovery { providers: Vec::new(), skipped: vec![(label, reason)] })
 }
 
 /// The plugin directory: `env` (LIMITS_TUI_PLUGIN_DIR) when set and not
@@ -776,6 +785,39 @@ mod tests {
             ("First", Duration::from_secs(60), &["A_B"][..])
         );
         assert_eq!(first.exe, std::fs::canonicalize(scratch.path("a-first/fetch")).unwrap());
+    }
+
+    #[test]
+    fn discovery_is_skipped_while_an_earlier_one_is_stuck() {
+        static SLOT: OneAtATime = OneAtATime::new();
+        let scratch = Scratch::new("ext-stuck");
+        plugin(&scratch.0, "p", "p", "true", &json!({}));
+        let turn = SLOT.claim().expect("free at first");
+        let start = Instant::now();
+        let found = discover_with(scratch.0.clone(), &SLOT, Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+        assert!(found.providers.is_empty());
+        assert_eq!(
+            found.skipped,
+            [(scratch.0.display().to_string(), "an earlier plugin discovery is stuck".to_string())]
+        );
+        assert!(SLOT.is_held(), "the refused discovery let go of the stuck one's slot");
+        // Once the stuck one ends, discovery runs again and lets go when done.
+        drop(turn);
+        let found = discover_with(scratch.0.clone(), &SLOT, Duration::from_secs(5));
+        assert_eq!(ids(&found), ["p"]);
+        assert!(!SLOT.is_held(), "the slot outlived the discovery");
+    }
+
+    #[test]
+    fn discovery_past_its_timeout_reads_nothing() {
+        static SLOT: OneAtATime = OneAtATime::new();
+        let scratch = Scratch::new("ext-late");
+        plugin(&scratch.0, "p", "p", "true", &json!({}));
+        let found = discover_with(scratch.0.clone(), &SLOT, Duration::ZERO);
+        assert!(found.providers.is_empty());
+        assert_eq!(found.skipped, [(scratch.0.display().to_string(), "plugin discovery timed out".to_string())]);
+        assert!(wait_until(100, || !SLOT.is_held()), "the discovery never let go");
     }
 
     #[test]

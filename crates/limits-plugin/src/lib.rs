@@ -3,6 +3,7 @@
 //! bounded file reads, JSON numbers, timeouts, a safe `PATH`).
 
 pub mod child;
+pub mod helper;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
@@ -355,18 +356,15 @@ fn read_until(
     read: impl FnOnce(&std::path::Path, libc::c_int) -> std::io::Result<String> + Send + 'static,
 ) -> std::io::Result<String> {
     let slot = HelperSlot::new(path).ok_or_else(stuck)?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new().name("read_small_file".into()).spawn(move || {
-        let result = helper_read(&slot.0, deadline, lookup, read);
-        drop(slot);
-        let _ = tx.send(result);
-    })?;
-    match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
-        // The helper ended without an answer: it panicked, which is no timeout.
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other("file read helper failed")),
-    }
+    let path = path.to_path_buf();
+    helper::run_until("read_small_file", deadline, slot, move || helper_read(&path, deadline, lookup, read))
+        .unwrap_or_else(|e| {
+            Err(match e {
+                helper::HelperError::TimedOut => timed_out(),
+                helper::HelperError::Spawn(e) => e,
+                helper::HelperError::Panicked => std::io::Error::other("file read helper failed"),
+            })
+        })
 }
 
 /// A read helper's work, past taking its slot: look up the target, then read it.
