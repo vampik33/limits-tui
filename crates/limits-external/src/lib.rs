@@ -85,10 +85,9 @@ impl Provider for ExternalProvider {
     /// program is checked again first, as at discovery, and must still be
     /// the same file path.
     fn fetch(&self) -> ProbeResult {
-        match trusted(&self.exe, Kind::Program) {
-            Ok(real) if real == self.exe => {}
-            Ok(_) => return Err(ProbeError::new(ErrorCode::Failed, "the plugin program has moved")),
-            Err(reason) => return Err(ProbeError::new(ErrorCode::Failed, reason)),
+        let real = trusted(&self.exe, Kind::Program).map_err(|reason| ProbeError::new(ErrorCode::Failed, reason))?;
+        if real != self.exe {
+            return Err(ProbeError::new(ErrorCode::Failed, "the plugin program has moved"));
         }
         let deadline = Instant::now() + self.timeout;
         let mut cmd = Command::new(&self.exe);
@@ -119,15 +118,17 @@ pub fn discover() -> Discovery {
         Ok(None) => return Discovery::default(),
         Err(reason) => return Discovery { providers: Vec::new(), skipped: vec![(PLUGIN_DIR_ENV.into(), reason)] },
     };
-    let (tx, rx) = std::sync::mpsc::channel();
     let label = root.display().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("discover_plugins".into()).spawn(move || {
         let _ = tx.send(discover_in(&root, Instant::now() + DISCOVERY_TIMEOUT));
     });
-    let reason = match spawned.map(|_| rx.recv_timeout(DISCOVERY_TIMEOUT)) {
-        Ok(Ok(found)) => return found,
-        Ok(Err(_)) => "plugin discovery timed out".to_string(),
+    let reason = match spawned {
         Err(e) => format!("plugin discovery could not start: {e}"),
+        Ok(_) => match rx.recv_timeout(DISCOVERY_TIMEOUT) {
+            Ok(found) => return found,
+            Err(_) => "plugin discovery timed out".to_string(),
+        },
     };
     Discovery { providers: Vec::new(), skipped: vec![(label, reason)] }
 }
@@ -177,16 +178,17 @@ pub fn discover_in(root: &Path, deadline: Instant) -> Discovery {
             Err(reason) => found.skipped.push((name, reason)),
         }
     }
-    for (name, provider) in &loaded {
-        if loaded.iter().filter(|(_, other)| other.id == provider.id).count() > 1 {
-            found.skipped.push((name.clone(), format!("another plugin also has the id \"{}\"", provider.id)));
+    let mut ids = std::collections::BTreeMap::new();
+    for (_, provider) in &loaded {
+        *ids.entry(provider.id).or_insert(0) += 1;
+    }
+    for (name, provider) in loaded {
+        if ids[provider.id] > 1 {
+            found.skipped.push((name, format!("another plugin also has the id \"{}\"", provider.id)));
+        } else {
+            found.providers.push(Box::leak(Box::new(provider)));
         }
     }
-    found.providers = loaded
-        .into_iter()
-        .filter(|(name, _)| !found.skipped.iter().any(|(skipped, _)| skipped == name))
-        .map(|(_, provider)| &*Box::leak(Box::new(provider)))
-        .collect();
     found
 }
 
@@ -276,11 +278,12 @@ impl Manifest {
         }
         let name = text(json, "name", MAX_NAME)?.ok_or("no \"name\"")?;
         let icon = text(json, "icon", 1)?.ok_or("no \"icon\"")?;
-        let rgb = match json["rgb"].as_array().map(|a| a.iter().map(json_int).collect::<Vec<_>>()) {
-            Some(c) if c.len() == 3 && c.iter().all(|v| v.is_some_and(|v| (0..=255).contains(&v))) => {
-                let c: Vec<u8> = c.into_iter().map(|v| v.unwrap_or(0) as u8).collect();
-                (c[0], c[1], c[2])
-            }
+        let byte = |v: &Value| json_int(v).and_then(|v| u8::try_from(v).ok());
+        let rgb = match json["rgb"].as_array().map(Vec::as_slice) {
+            Some([r, g, b]) => match (byte(r), byte(g), byte(b)) {
+                (Some(r), Some(g), Some(b)) => (r, g, b),
+                _ => return Err("\"rgb\" is not three integers 0-255".into()),
+            },
             _ => return Err("\"rgb\" is not three integers 0-255".into()),
         };
         let exe = text(json, "exe", MAX_EXE)?.ok_or("no \"exe\"")?;
