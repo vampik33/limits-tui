@@ -330,8 +330,8 @@ impl Drop for Claimed {
 /// Where the symlink at `path` points, made absolute; `None` if `path` is no
 /// symlink (or can't be looked up).
 pub(crate) fn link_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    let target = std::fs::read_link(path).ok()?;
-    Some(path.parent().map_or_else(|| target.clone(), |dir| dir.join(&target)))
+    // `with_file_name` keeps an absolute target as it is.
+    Some(path.with_file_name(std::fs::read_link(path).ok()?))
 }
 
 /// `read_small_file`, given up at `deadline` with `TimedOut`. O_NONBLOCK
@@ -354,27 +354,10 @@ fn read_until(
     lookup: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf> + Send + 'static,
     read: impl FnOnce(&std::path::Path, libc::c_int) -> std::io::Result<String> + Send + 'static,
 ) -> std::io::Result<String> {
-    use std::io::{Error, ErrorKind};
-    let stuck = || Error::new(ErrorKind::TimedOut, "an earlier read of the file is stuck");
-    let timed_out = || Error::new(ErrorKind::TimedOut, "file read timed out");
     let slot = HelperSlot::new(path).ok_or_else(stuck)?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("read_small_file".into()).spawn(move || {
-        let path = slot.0.clone();
-        let result = (|| {
-            let lookup_claim = Claimed::new(Claim::Lookup(path.clone())).ok_or_else(stuck)?;
-            let target = lookup(&path);
-            drop(lookup_claim);
-            // The probe gave up during the lookup: don't start an open nobody waits for.
-            if std::time::Instant::now() >= deadline {
-                return Err(timed_out());
-            }
-            let _read_claim = Claimed::new(Claim::Read(path.clone(), target.clone())).ok_or_else(stuck)?;
-            match &target {
-                Some(target) => read(target, 0),
-                None => read(&path, libc::O_NOFOLLOW),
-            }
-        })();
+        let result = helper_read(&slot.0, deadline, lookup, read);
         drop(slot);
         let _ = tx.send(result);
     })?;
@@ -382,8 +365,38 @@ fn read_until(
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(timed_out()),
         // The helper ended without an answer: it panicked, which is no timeout.
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::other("file read helper failed")),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other("file read helper failed")),
     }
+}
+
+/// A read helper's work, past taking its slot: look up the target, then read it.
+fn helper_read(
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+    lookup: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
+    read: impl FnOnce(&std::path::Path, libc::c_int) -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    let target = {
+        let _lookup_claim = Claimed::new(Claim::Lookup(path.to_path_buf())).ok_or_else(stuck)?;
+        lookup(path)
+    };
+    // The probe gave up during the lookup: don't start an open nobody waits for.
+    if std::time::Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let _read_claim = Claimed::new(Claim::Read(path.to_path_buf(), target.clone())).ok_or_else(stuck)?;
+    match &target {
+        Some(target) => read(target, 0),
+        None => read(path, libc::O_NOFOLLOW),
+    }
+}
+
+fn stuck() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "an earlier read of the file is stuck")
+}
+
+fn timed_out() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "file read timed out")
 }
 
 /// Probe timeout from env var `var` (seconds, may be fractional), else
