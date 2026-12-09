@@ -80,6 +80,12 @@ impl Default for OneAtATime {
     }
 }
 
+impl std::fmt::Debug for OneAtATime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OneAtATime").field("held", &self.is_held()).finish()
+    }
+}
+
 /// A held `OneAtATime` slot, let go when dropped.
 pub struct Turn(&'static AtomicBool);
 

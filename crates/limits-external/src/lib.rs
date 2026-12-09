@@ -60,6 +60,9 @@ pub struct ExternalProvider {
     stale_after: Option<i64>,
     no_data_hint: Option<&'static str>,
     env_vars: &'static [&'static str],
+    /// One trust check at a time for this plugin: a check stuck on a stalled
+    /// filesystem must not let each fetch add another stuck thread.
+    checking: &'static OneAtATime,
 }
 
 impl Provider for ExternalProvider {
@@ -84,14 +87,11 @@ impl Provider for ExternalProvider {
     /// `<exe> fetch`, bounded like every probe child: in `/`, with a safe
     /// PATH, stdin and stderr closed, its group killed by the deadline. The
     /// program is checked again first, as at discovery, and must still be
-    /// the same file path.
+    /// the same file path; that check is bounded by the same deadline.
     fn fetch(&self) -> ProbeResult {
-        let real = trusted(&self.exe, Kind::Program).map_err(|reason| ProbeError::new(ErrorCode::Failed, reason))?;
-        if real != self.exe {
-            return Err(ProbeError::new(ErrorCode::Failed, "the plugin program has moved"));
-        }
         let deadline = Instant::now() + self.timeout;
-        let mut cmd = Command::new(&self.exe);
+        let exe = self.checked_exe(deadline)?;
+        let mut cmd = Command::new(exe);
         cmd.arg("fetch").current_dir("/");
         inherit_safe_path(&mut cmd, std::env::var_os("PATH").as_deref());
         match child::run_bounded_timed(&mut cmd, deadline) {
@@ -99,6 +99,32 @@ impl Provider for ExternalProvider {
             Some(run) if run.timed_out => Err(ProbeError::new(ErrorCode::Timeout, "the plugin did not answer in time")),
             Some(run) => parse_reply(&run.stdout, unix_now()),
         }
+    }
+}
+
+impl ExternalProvider {
+    /// The program's trust check, run on a helper thread under `deadline`:
+    /// `trusted` stats and canonicalizes, which a stalled filesystem can block
+    /// on, so it is bounded like every other blocking probe step. One check at
+    /// a time per plugin: while one is stuck, later ones fail at once instead of
+    /// adding another stuck thread each.
+    fn checked_exe(&self, deadline: Instant) -> Result<PathBuf, ProbeError> {
+        let turn = self
+            .checking
+            .claim()
+            .ok_or_else(|| ProbeError::new(ErrorCode::Failed, "an earlier plugin check is stuck"))?;
+        let exe = self.exe.clone();
+        let checked =
+            run_until("plugin-check", deadline, turn, move || trusted(&exe, Kind::Program)).map_err(|e| match e {
+                HelperError::TimedOut => ProbeError::new(ErrorCode::Timeout, "the plugin check timed out"),
+                HelperError::Spawn(e) => ProbeError::new(ErrorCode::Failed, format!("the plugin check failed: {e}")),
+                HelperError::Panicked => ProbeError::new(ErrorCode::Failed, "the plugin check failed"),
+            })?;
+        let real = checked.map_err(|reason| ProbeError::new(ErrorCode::Failed, reason))?;
+        if real != self.exe {
+            return Err(ProbeError::new(ErrorCode::Failed, "the plugin program has moved"));
+        }
+        Ok(real)
     }
 }
 
@@ -335,6 +361,7 @@ impl Manifest {
     /// The provider, its text leaked: it lives as long as the app.
     fn into_provider(self, exe: PathBuf) -> ExternalProvider {
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let checking: &'static OneAtATime = Box::leak(Box::new(OneAtATime::new()));
         ExternalProvider {
             id: leak(self.id),
             name: leak(self.name),
@@ -346,6 +373,7 @@ impl Manifest {
             stale_after: self.stale_after_secs,
             no_data_hint: self.no_data_hint.map(leak),
             env_vars: Box::leak(self.env_vars.into_iter().map(leak).collect::<Vec<_>>().into_boxed_slice()),
+            checking,
         }
     }
 }
@@ -1007,6 +1035,31 @@ true
         std::os::unix::fs::symlink(&elsewhere, &provider.exe).unwrap();
         let e = error_of(fetch(provider).0);
         assert!(e.detail.contains("moved"), "{e:?}");
+    }
+
+    #[test]
+    fn fetch_fails_fast_while_an_earlier_check_is_stuck() {
+        let scratch = Scratch::new("ext-check-stuck");
+        let provider = one_plugin(&scratch, &format!("echo '{REPLY}'"), &json!({}));
+        let held = provider.checking.claim().expect("free at first");
+        let (result, took) = fetch(provider);
+        let e = error_of(result);
+        assert_eq!(e.code, ErrorCode::Failed);
+        assert!(e.detail.contains("an earlier plugin check is stuck"), "{e:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        drop(held);
+        assert!(fetch(provider).0.is_ok());
+    }
+
+    #[test]
+    fn a_check_past_its_deadline_is_a_timeout_and_lets_go() {
+        let scratch = Scratch::new("ext-check-deadline");
+        let provider = one_plugin(&scratch, &format!("echo '{REPLY}'"), &json!({}));
+        let e = provider.checked_exe(Instant::now()).expect_err("checked past its deadline");
+        assert_eq!(e.code, ErrorCode::Timeout, "{e:?}");
+        assert!(e.detail.contains("the plugin check timed out"), "{e:?}");
+        assert!(wait_until(100, || !provider.checking.is_held()), "the check never let go");
+        assert_eq!(provider.checked_exe(Instant::now() + Duration::from_secs(5)).unwrap(), provider.exe);
     }
 
     #[test]
