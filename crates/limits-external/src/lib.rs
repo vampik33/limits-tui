@@ -1052,6 +1052,17 @@ true
     }
 
     #[test]
+    fn a_check_past_its_deadline_is_a_timeout_and_lets_go() {
+        let scratch = Scratch::new("ext-check-deadline");
+        let provider = one_plugin(&scratch, &format!("echo '{REPLY}'"), &json!({}));
+        let e = provider.checked_exe(Instant::now()).expect_err("checked past its deadline");
+        assert_eq!(e.code, ErrorCode::Timeout, "{e:?}");
+        assert!(e.detail.contains("the plugin check timed out"), "{e:?}");
+        assert!(wait_until(100, || !provider.checking.is_held()), "the check never let go");
+        assert_eq!(provider.checked_exe(Instant::now() + Duration::from_secs(5)).unwrap(), provider.exe);
+    }
+
+    #[test]
     fn fetch_refuses_output_over_the_limit_that_ends_in_a_valid_reply() {
         let scratch = Scratch::new("ext-oversized");
         let provider = one_plugin(

@@ -28,7 +28,7 @@ plugins/<folder>/<exe>
 limits-tui runs a plugin only if the plugin directory, the plugin's folder, `plugin.json` and the program, each
 with its symlinks resolved, and every folder above them up to `/`, are owned by you or root and not writable by
 group or others (a sticky folder like `/tmp` is fine), and the program is executable. The program is checked again
-before each fetch, and a fetch fails if it no longer passes or its path now leads to another file. A plugin that fails a check, has an invalid `plugin.json` or shares its `id` with another plugin is
+before each fetch, within its `timeout_secs`, and a fetch fails if it no longer passes or its path now leads to another file. A plugin that fails a check, has an invalid `plugin.json` or shares its `id` with another plugin is
 skipped; `limits-tui --once` names each one on stderr (`plugin <folder>: <reason>`). At most 16 plugins load.
 
 ## plugin.json
